@@ -1,0 +1,12 @@
+build/
+*.dll
+*.o
+*.bmp
+*.log
+*.dxil
+*.ll
+disasm/
+dumps/
+patched/
+__pycache__/
+.DS_Store

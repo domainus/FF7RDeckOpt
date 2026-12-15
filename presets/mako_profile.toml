@@ -1,0 +1,40 @@
+# Append this profile to ~/.config/mako-render/conf.toml on Steam Deck (Decky-MultiFrameGen / MAKO)
+# Also set "disable_hdr_exposure": true for "final-fantasy-vii-rebirth" in
+# ~/.config/mako-render/profile-wrapper-settings.json (and unset DXVK_HDR) so FF7 Rebirth creates
+# an SDR 8-bit swapchain (VK_FORMAT_B8G8R8A8_UNORM) where MAKO frame generation activates cleanly.
+
+[[profile]]
+name = "final-fantasy-vii-rebirth"
+active_in = "ff7rebirth_.exe"
+frame_generation_model = "mako-fg"
+mako_fg_mode = "balanced"
+scaling_enabled = false
+scaling_method = "mako"
+scaling_factor = 1.0
+scaling_supersampling = false
+scaling_sharpness = 0.0
+frame_generation_provisioned = true
+frame_generation_enabled = true
+frame_generation_refresh_threshold = 0
+gpu_headroom_percent = 0
+base_fps_cap = 0
+multiplier = 2
+adaptive = true
+adaptive_auto_base_fps_cap = false
+adaptive_fractional_real_frame_priority = "auto"
+target_fps = 90
+adaptive_target_refresh_rate = true
+adaptive_max_multiplier = 3
+adaptive_stable_cadence = true
+gamescope_vrr_mode = "follow-steam"
+dynamic_cadence_recovery = false
+dynamic_cadence_probe_interval_seconds = 2.0
+ultra_performance = false
+flow_scale = 0.85
+performance_mode = false
+pacing = "none"
+overlay = false
+hdr_quality = "balanced"
+swapchain_image_count_compatibility = false
+mailbox_presentation_compatibility = false
+anti_lag = false

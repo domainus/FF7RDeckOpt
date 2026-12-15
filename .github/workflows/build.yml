@@ -1,0 +1,25 @@
+name: Build FF7RDeckOpt
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MinGW-w64
+        run: sudo apt-get update && sudo apt-get install -y g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+      - name: Build d3d12.dll
+        run: chmod +x build.sh && ./build.sh
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FF7RDeckOpt-d3d12
+          path: |
+            build/d3d12.dll
+            presets/FF7RDeckOpt.ini
+            presets/FF7RDeckOpt_native.ini
