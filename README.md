@@ -20,13 +20,13 @@ Tested on **Steam Deck OLED** (Zen 2 4c/8t, 8-CU RDNA2, SteamOS, Proton 11.0, vk
 | **Vanilla Stock (`master=0`)** | 22.98 FPS | 43.52 ms | 22.98 FPS | Reference | — |
 | **FF7RDeckOpt Native Preset** (paired ABAB, 720f) | **34.28 FPS** | **29.17 ms** | **34.88 FPS** | **36.92 dB PSNR**, `0.47%` MAE | **+49.2% avg (+51.8% p50)** |
 
-### 2. Full 3-Layer 90 FPS Stack (`FF7RDeckOpt v10.2` + `OptiScaler AMD FSR 3.1.5` + `MAKO` FG)
+### 2. Full 3-Layer 90 FPS Stack (`FF7RDeckOpt v10.4` + `OptiScaler AMD FSR 3.1.5` + `MAKO` FG)
 
-| Configuration | Base FPS (D3D12) | MAKO Presented Output | Output Interval | Notes |
-|---|---:|---:|---:|---|
-| **No Mod (`master=0`) + FSR 3.1.5 (66%) + MAKO (`balanced`)** | 26.13 FPS (22.16 pan) | 78.39 FPS (66.48 pan) | 12.76 ms (15.04 pan) | Falls 12–24 FPS short of 90 |
-| **FF7RDeckOpt v10.2 + FSR 3.1.5 (66%) + MAKO (`balanced`)** | **30.0–33.2 FPS** (28.0–29.0 pan) | **89.8–90.0 FPS** (**82.7–86.9 pan**) | **11.14 ms** (`sd=0.89 ms`, `p99=12.5 ms`) | **Default preset, verified from cold boot** |
-| **FF7RDeckOpt v10.2 + FSR 3.1.5 (Dyn 50–66%) + MAKO (`balanced`)** | 35.41 FPS | **89.89 FPS** | 11.12 ms | Optional extra headroom for heavy combat |
+| Configuration | Base FPS (D3D12) | MAKO Presented Output | Visual Fidelity vs Stock | Notes |
+|---|---:|---:|---|---|
+| **No Mod (`master=0`) + FSR 3.1.5 (66%) + MAKO (`balanced`)** | 24.1–26.1 FPS (22.2 pan) | 72–78 FPS (66.5 pan) | Reference | Falls 12–24 FPS short of 90 |
+| **FF7RDeckOpt v10.4 + FSR 3.1.5 (66%) + MAKO (`balanced`)** | **26.2–32.7 FPS** (`+9%` heaviest Kalm archway → `32.7` indoors) | **79–90 FPS** (locked `90` indoors / most areas) | **Indistinguishable from stock** (`MAE 0.61` indoors vs `0.51` stock-to-stock; `MAE 1.27` plaza vs `1.44` stock-to-stock) | **Zero-artifact default (`DistanceCubeArray`-clean, every-frame shadows/fog/TLV)** |
+| **FF7RDeckOpt v10.4 + FSR 3.1.5 (Dyn 50–66%) + MAKO (`balanced`)** | 32–35 FPS | **89.9–90.0 FPS** | Clean | Optional extra headroom for heavy combat |
 
 ---
 
@@ -46,23 +46,23 @@ Tested on **Steam Deck OLED** (Zen 2 4c/8t, 8-CU RDNA2, SteamOS, Proton 11.0, vk
 
 ---
 
-## Optimization Breakdown (`v10.2`)
+## Optimization Breakdown (`v10.4`)
 
 Every shader optimization is written as validated DXIL IR (scripts in [`scripts/`](scripts/)) and compiled into [`src/opt_shaders.h`](src/opt_shaders.h), selected dynamically per PSO via `FF7RDeckOpt.ini`:
 
-### 1. MassiveEnvironment Meshlet Culling & Visibility (`MeshCullOpt=3`)
+### 1. MassiveEnvironment Meshlet Culling & Visibility (`MeshCullOpt=2`)
 - **`mesh_cull_v1/v2` (`CS_dbbac30a85e6722a`, `GenerateMassiveEnvironmentBatchedMeshlets`):** Wave-coalesced atomic appends (`WaveActiveCountBits` + `WavePrefixCountBits` + single lane `atomicAdd`) plus early-out frustum/screen-size/LOD rejection that defers 48 bytes of per-meshlet VRAM loads and quaternion math.
 - **`mesh_cull2_v1` (`CS_950fe906c10c1cba`) & `cp_cull_v1` (`CS_b627bae9c87045d3`):** Bit-exact wave-coalesced counter atomics.
 - **`vis_wave_v1` (`CS_647ec3b7788d61f4`, `GenerateBatchedMeshletsFromVisibilityCS`):** Loop-free, 100% bit-exact `WaveActiveAllTrue(wordIdx == first)` fast path (1 coalesced `atomicOr` per uniform 8×8 screen tile) with exact per-lane `atomicOr` fallback on mixed-meshlet tiles — zero dropped meshlets and zero cobblestone flickering.
-- **`nodes_throttle_v1` (`CS_0821c3da1e8afcd2`):** Throttles non-rendering streaming feedback atomics to 1/4 frames.
+- **`nodes_throttle_v1` (`CS_0821c3da1e8afcd2`, optional `MeshCullOpt=3`):** Default `MeshCullOpt=2` keeps every-frame streaming feedback (zero 4-frame LOD pop-in delay for `<0.03 ms` at 66%).
 
-### 2. Lighting, Reflections, GI, Fog & Shadows
-- **Reflection Environment (`CS_f6b2e1b7c2560bab`, `ReflectionOpt=4` / `5`):** Eliminates the stock shader's register-spilling stack `alloca` arrays and 120× `Log2` / 15× `Exp` probe-weighting loop with Pure-SSA cubemap evaluation (`ReflectionOpt=4`: smoothstep-gated Top-2 3-tap with zero probe boundary popping; `ReflectionOpt=5`: Top-1 3-tap + 3-tap fallback for max native speed).
-- **Precomputed Diffuse GI (`CS_397d5b24b450f2a8`, `PLEOpt=3`, `PLERate=1` / `2`):** 2×2 quad-store + loop-free Pure-SSA Top-2 linear SH evaluation replacing the 8-corner `DistanceCubeArray` + 72× `Log2` / 9× `Exp` loop.
-- **Volumetric CompoundLight (`CS_9defc9fb8a982276`, `FogShaderOpt=2`, `FogFullRate=1`):** Pure-SSA Top-1 SH probe + 1-gather 4-tap shadow PCF in 2×1 X-pair mode, running every frame (`FogFullRate=1`) so UE4's transient render-graph 3D fog texture never reads uninitialized/aliased memory on the Title Menu or cutscenes.
-- **Directional Shadow PCF & Far Cascade (`ShadowFarRate=1`, `ShadowPCFOpt=1`):** Default preset keeps `ShadowFarRate=1` (100% real every-frame shadows, zero shadow swimming/sliding when rotating the camera, flat `<2 ms` max-vs-avg frame pacing for smooth MAKO cadence) paired with centered 1-gather 2×2 blue-noise bilinear PCF (`ShadowPCFOpt=1`). Optional `ShadowFarRate=4` + `ShadowFarSlice=1` caching remains available in `FF7RDeckOpt_native.ini` (with scene-cut auto-invalidation and RDG aliasing-immune cache restore in `ClearDSV`).
+### 2. Lighting, Reflections, GI, Fog & Shadows (100% `DistanceCubeArray`-Clean)
+- **Reflection Environment (`CS_f6b2e1b7c2560bab`, `ReflectionOpt=6`):** `refl_occ` keeps **100% of UE4's `DistanceCubeArray` wall-occlusion, full 5-tap directional cubemap lobes, and smooth 8-corner trilinear probe blending** while pruning negligible `<12%` corner probes with a C0-continuous soft ramp — zero sky-reflection leaking onto shaded metal/interiors and zero glossy floor tinting. *(Optional Pure-SSA `1..5` remain available for max native speed.)*
+- **Precomputed Diffuse GI (`CS_397d5b24b450f2a8`, `PLEOpt=2`, `PLERate=1`):** 2×2 quad-store keeping **100% of UE4's stock 8-corner `DistanceCubeArray` wall-occlusion** — eliminates indoor daylight leaks and probe-cell diamond seams completely (`MAE 0.61` vs `0.51` stock-to-stock in Kalm Inn 2F) while cutting PLE cost ~4×.
+- **Volumetric CompoundLight (`CS_9defc9fb8a982276`, `FogShaderOpt=4`, `FogFullRate=1`):** `fog_occ2` runs 2×1 X-pair + 1-gather 4-tap shadow PCF while **preserving full `DistanceCubeArray` wall-occlusion** + C0-continuous `c=0.12` soft-ramp probe pruning, running every frame (`FogFullRate=1`) so UE4's transient render-graph 3D fog texture never strobes on the Title Menu or cutscenes and never leaks daylight into foggy caves/interiors.
+- **Directional Shadow PCF & Far Cascade (`ShadowFarRate=1`, `ShadowPCFOpt=1`):** Default preset keeps `ShadowFarRate=1` (100% real every-frame shadows, zero shadow swimming/sliding when rotating the camera, flat frame pacing for smooth MAKO cadence) paired with centered 1-gather 2×2 blue-noise bilinear PCF (`ShadowPCFOpt=1`). Optional `ShadowFarRate=4` + `ShadowFarSlice=1` caching remains available in `FF7RDeckOpt_native.ini` (with scene-cut auto-invalidation and RDG aliasing-immune cache restore in `ClearDSV`).
 - **Translucency Lighting Volume (`PS_da9fe8cb663381a2`, `TLVFilterOpt=1`, `TLVRate=1`):** Fast 4-tap tetrahedral 3D filter running every frame (`TLVRate=1`, zero FPS cost at 66% while eliminating transient RDG translucency-aliasing risk in combat spells, water, and cutscenes).
-- **Temporal GTAO (`PS_1400ef2327ab1fb1`, `GTAOOpt=1` / `2`):** 2×4 (`1`, flicker-free default) or 1×4 (`2`, max native speed) temporal blue-noise horizon sampling replacing stock 4×4.
+- **Temporal GTAO (`PS_1400ef2327ab1fb1`, `GTAOOpt=0` default / `1` / `2`):** Default `0` keeps stock 4×4 GTAO (costs `<0.2 ms` at 66% and preserves exact indoor doorway/crevice AO without brightening); `1` (2×4) and `2` (1×4) remain available for native-res speed.
 
 ---
 
@@ -79,7 +79,7 @@ Every shader optimization is written as validated DXIL IR (scripts in [`scripts/
    WINEDLLOVERRIDES="d3d12=n,b" %command%
    ```
 
-### Option B: Full 90 FPS Max Quality Stack (`FF7RDeckOpt v10.2` + `OptiScaler AMD FSR 3.1.5` + `MAKO`)
+### Option B: Full 90 FPS Max Quality Stack (`FF7RDeckOpt v10.4` + `OptiScaler AMD FSR 3.1.5` + `MAKO`)
 1. Install `d3d12.dll` and `presets/FF7RDeckOpt.ini` into `End/Binaries/Win64/`.
 2. Install **OptiScaler** as `dxgi.dll` in `End/Binaries/Win64/` (alongside `amd_fidelityfx_dx12.dll` / `amd_fidelityfx_upscaler_dx12.dll` / `fakenvapi.dll`) with these key settings in `OptiScaler.ini`:
    - `[Upscalers] Dx12Upscaler=fsr31`

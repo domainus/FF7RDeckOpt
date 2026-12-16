@@ -182,10 +182,10 @@ struct OptConfig {
     std::atomic<int> shadowFarRate{1};            // Far shadow cascade 1 temporal cache period (1=every frame, 2..4)
     std::atomic<int> fogInjectRate{1};            // InjectCompoundLightCS temporal rate
     std::atomic<int> fogFullRate{1};              // Full 4-pass Volumetric CompoundLight temporal rate (staggered)
-    std::atomic<int> fogShaderOpt{0};             // 1=fog_ssa1, 2=fog_ssa2 (2x1), 3=full 2x1 volumetric pipeline (ssa2+comp_x2+integ_x2)
+    std::atomic<int> fogShaderOpt{0};             // 1=fog_ssa1, 2=fog_ssa2 (2x1), 3=full 2x1 pipeline, 4=fog_occ2 (2x1 + DistanceCubeArray)
     std::atomic<int> shadowFarSlice{0};           // 1=scissor-strip 2-half time-slicing of Shadow Cascade 1 (lifts 1% lows)
-    std::atomic<int> reflOpt{0};                  // CS_f6b2e1b7: 1=ssa1, 2=ssa2, 3=ssa3, 4=gated 2p 3-tap, 5=1p 3-tap + 3-tap fb
-    std::atomic<int> pleOpt{0};                   // CS_397d5b24: 1=2x1, 2=2x2, 3=2x2 + Pure-SSA Top-2 SH
+    std::atomic<int> reflOpt{0};                  // CS_f6b2e1b7: 1..5=ssa1..5, 6=refl_occ (DistCube 5-tap), 7=refl_occ_3tap (DistCube 3-tap)
+    std::atomic<int> pleOpt{0};                   // CS_397d5b24: 1=2x1 DistCube, 2=2x2 DistCube, 3=2x2 SSA, 4=2x2 DistCube + c=0.12 soft-ramp
     std::atomic<int> pleRate{1};                  // CS_397d5b24 temporal update period (1=every frame, 2=every 2nd frame)
     std::atomic<int> contactOpt{0};               // PS_c9b3269f + PS_ff134b6b: 1=4-step dithered contact shadows (vs 8-step)
     std::atomic<int> shadowPCFOpt{0};             // PS_ed87c91b: 1=centered 1-gather 2x2 bilinear blue-noise PCF (vs 4-gather 4x4)
@@ -295,7 +295,7 @@ struct PSOInfo {
     DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
     bool isCompute = false;
     bool isMesh = false;
-    ID3D12PipelineState* altPSO[6] = {}; // optional optimized replacement PSOs (variants 1..5)
+    ID3D12PipelineState* altPSO[8] = {}; // optional optimized replacement PSOs (variants 1..7)
 };
 
 struct ShaderBlobEntry {
@@ -1817,17 +1817,17 @@ static ID3D12PipelineState* SelectOptPSO(const PSOInfo& info, ID3D12PipelineStat
     if (info.isCompute) {
         if (info.csHash == 0xf6b2e1b7c2560babULL) {
             int v = g_opt.reflOpt.load(std::memory_order_relaxed);
-            if (v >= 1 && v <= 5 && info.altPSO[v]) return info.altPSO[v];
+            if (v >= 1 && v <= 7 && info.altPSO[v]) return info.altPSO[v];
         } else if (info.csHash == 0x397d5b24b450f2a8ULL) {
             int v = g_opt.pleOpt.load(std::memory_order_relaxed);
-            if (v >= 1 && v <= 3 && info.altPSO[v]) return info.altPSO[v];
+            if (v >= 1 && v <= 4 && info.altPSO[v]) return info.altPSO[v];
         } else if (info.csHash == 0x9defc9fb8a982276ULL) {
             int v = g_opt.fogShaderOpt.load(std::memory_order_relaxed);
-            int slot = (v >= 2) ? 2 : v;
-            if (slot >= 1 && slot <= 2 && info.altPSO[slot]) return info.altPSO[slot];
+            int slot = (v == 4) ? 3 : ((v >= 2) ? 2 : v);
+            if (slot >= 1 && slot <= 3 && info.altPSO[slot]) return info.altPSO[slot];
         } else if (info.csHash == 0x3286f56a9b06f77dULL || info.csHash == 0x35d4ca454c893dd8ULL) {
             int v = g_opt.fogShaderOpt.load(std::memory_order_relaxed);
-            if (v >= 3 && info.altPSO[1]) return info.altPSO[1];
+            if (v == 3 && info.altPSO[1]) return info.altPSO[1];
         } else if (info.csHash == 0xdbbac30a85e6722aULL) {
             int v = g_opt.meshCullOpt.load(std::memory_order_relaxed);
             int slot = (v >= 2) ? 2 : v;
@@ -1947,18 +1947,18 @@ static void STDMETHODCALLTYPE hk_CL_Dispatch(ID3D12GraphicsCommandList* cl, UINT
             int pv = g_opt.pleOpt.load(std::memory_order_relaxed);
             if (pv == 1 && st->curPSOInfo.altPSO[1]) {
                 x = (x + 1) / 2;
-            } else if ((pv == 2 || pv == 3) && st->curPSOInfo.altPSO[pv]) {
+            } else if ((pv == 2 || pv == 3 || pv == 4) && st->curPSOInfo.altPSO[pv]) {
                 x = (x + 1) / 2;
                 y = (y + 1) / 2;
             }
         } else if (st->curPSOInfo.csHash == 0x9defc9fb8a982276ULL) {
             int fv = g_opt.fogShaderOpt.load(std::memory_order_relaxed);
-            if (fv >= 2 && st->curPSOInfo.altPSO[2]) {
+            if (((fv == 2 || fv == 3) && st->curPSOInfo.altPSO[2]) || (fv == 4 && st->curPSOInfo.altPSO[3])) {
                 x = (x + 1) / 2;
             }
         } else if (st->curPSOInfo.csHash == 0x3286f56a9b06f77dULL || st->curPSOInfo.csHash == 0x35d4ca454c893dd8ULL) {
             int fv = g_opt.fogShaderOpt.load(std::memory_order_relaxed);
-            if (fv >= 3 && st->curPSOInfo.altPSO[1]) {
+            if (fv == 3 && st->curPSOInfo.altPSO[1]) {
                 x = (x + 1) / 2;
             }
         }
@@ -2465,18 +2465,22 @@ static int GetOptVariantsForHash(uint64_t hash, bool isCompute, OptShaderVariant
             out[2] = { 3, kDXIL_refl_v3, kDXIL_refl_v3_Size, "refl_ssa3" };
             out[3] = { 4, kDXIL_refl_v4, kDXIL_refl_v4_Size, "refl_ssa4" };
             out[4] = { 5, kDXIL_refl_v5, kDXIL_refl_v5_Size, "refl_ssa5" };
-            return 5;
+            out[5] = { 6, kDXIL_refl_occ, kDXIL_refl_occ_Size, "refl_occ" };
+            out[6] = { 7, kDXIL_refl_occ_3tap, kDXIL_refl_occ_3tap_Size, "refl_occ_3tap" };
+            return 7;
         }
         if (hash == 0x397d5b24b450f2a8ULL) {
             out[0] = { 1, kDXIL_ple_v1, kDXIL_ple_v1_Size, "ple_v1" };
             out[1] = { 2, kDXIL_ple_v2, kDXIL_ple_v2_Size, "ple_v2" };
             out[2] = { 3, kDXIL_ple_v3, kDXIL_ple_v3_Size, "ple_ssa2" };
-            return 3;
+            out[3] = { 4, kDXIL_ple_v4, kDXIL_ple_v4_Size, "ple_v4" };
+            return 4;
         }
         if (hash == 0x9defc9fb8a982276ULL) {
             out[0] = { 1, kDXIL_fog_ssa1, kDXIL_fog_ssa1_Size, "fog_ssa1" };
             out[1] = { 2, kDXIL_fog_ssa2, kDXIL_fog_ssa2_Size, "fog_ssa2" };
-            return 2;
+            out[2] = { 3, kDXIL_fog_occ2, kDXIL_fog_occ2_Size, "fog_occ2" };
+            return 3;
         }
         if (hash == 0x3286f56a9b06f77dULL) {
             out[0] = { 1, kDXIL_fog_comp_x2, kDXIL_fog_comp_x2_Size, "fog_comp_x2" };
@@ -2514,7 +2518,7 @@ static int GetOptVariantsForHash(uint64_t hash, bool isCompute, OptShaderVariant
 
 static void TryBuildGraphicsAltPSO(ID3D12Device* dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, PSOInfo& info) {
     if (!dev || !desc) return;
-    OptShaderVariant vars[5];
+    OptShaderVariant vars[8];
     int n = GetOptVariantsForHash(info.psHash, false, vars);
     for (int i = 0; i < n; ++i) {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC mod = *desc;
@@ -2537,7 +2541,7 @@ static void TryBuildGraphicsAltPSO(ID3D12Device* dev, const D3D12_GRAPHICS_PIPEL
 
 static void TryBuildComputeAltPSO(ID3D12Device* dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, PSOInfo& info) {
     if (!dev || !desc) return;
-    OptShaderVariant vars[5];
+    OptShaderVariant vars[8];
     int n = GetOptVariantsForHash(info.csHash, true, vars);
     for (int i = 0; i < n; ++i) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC mod = *desc;
@@ -2560,7 +2564,7 @@ static void TryBuildComputeAltPSO(ID3D12Device* dev, const D3D12_COMPUTE_PIPELIN
 
 static void TryBuildStreamAltPSO(ID3D12Device2* dev, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, PSOInfo& info) {
     if (!dev || !desc || !desc->pPipelineStateSubobjectStream || desc->SizeInBytes == 0) return;
-    OptShaderVariant vars[5];
+    OptShaderVariant vars[8];
     int n = 0;
     D3D12_PIPELINE_STATE_SUBOBJECT_TYPE targetType = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS;
     if (info.csHash) {
