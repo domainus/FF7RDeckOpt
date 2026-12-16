@@ -252,6 +252,7 @@ static ID3D12Device* g_device = nullptr;
 // Far Shadow Cascade 1 (VP=(2052,4, 2040x2040) on 4096x2048 D16 atlas) persistent backup texture
 static ID3D12Resource* g_shadowFarCache = nullptr;
 static ID3D12Resource* g_shadowAtlasLastRes = nullptr;
+static std::atomic<uint64_t> g_shadowAtlasLastFrame{0};
 static std::atomic<bool> g_shadowFarCacheValid{false};
 static std::mutex g_shadowCacheMutex;
 
@@ -1592,8 +1593,14 @@ static int GetShadowFarMode() {
     if (!g_opt.masterEnable.load(std::memory_order_relaxed)) return 0;
     int sfr = g_opt.shadowFarRate.load(std::memory_order_relaxed);
     if (sfr <= 1) return 0;
-    if (!g_shadowFarCacheValid.load(std::memory_order_acquire)) return 0;
     uint64_t fidx = g_frameIdx.load(std::memory_order_relaxed);
+    uint64_t lastF = g_shadowAtlasLastFrame.load(std::memory_order_relaxed);
+    // Invalidate cache across loading screens, menus, cutscenes, or zone transitions (>2 frames without shadow atlas)
+    if (lastF == 0 || fidx < lastF || (fidx - lastF) > 2ULL) {
+        g_shadowFarCacheValid.store(false, std::memory_order_release);
+        return 0;
+    }
+    if (!g_shadowFarCacheValid.load(std::memory_order_acquire)) return 0;
     if (g_opt.shadowFarSlice.load(std::memory_order_relaxed) != 0) {
         uint64_t m = fidx % 4ULL;
         if (m == 0) return 2; // left half
@@ -1601,6 +1608,41 @@ static int GetShadowFarMode() {
         return 1;             // skip
     }
     return ((fidx % (uint64_t)sfr) != 0) ? 1 : 0;
+}
+
+static void RestoreShadowFarFromCache(ID3D12GraphicsCommandList* cl, ID3D12Resource* atlas, int sfm) {
+    if (!g_shadowFarCache || !atlas || sfm == 0) return;
+    D3D12_RESOURCE_BARRIER b[2]{};
+    b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b[0].Transition.pResource = atlas;
+    b[0].Transition.Subresource = 0;
+    b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b[1].Transition.pResource = g_shadowFarCache;
+    b[1].Transition.Subresource = 0;
+    b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    o_CL_ResourceBarrier(cl, 2, b);
+
+    D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+    src.pResource = g_shadowFarCache; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; src.SubresourceIndex = 0;
+    dst.pResource = atlas; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dst.SubresourceIndex = 0;
+    if (sfm == 1) {
+        o_CL_CopyTextureRegion(cl, &dst, 2048, 0, 0, &src, nullptr);
+    } else if (sfm == 2) {
+        D3D12_BOX box{ 1024, 0, 0, 2048, 2048, 1 };
+        o_CL_CopyTextureRegion(cl, &dst, 3072, 0, 0, &src, &box);
+    } else {
+        D3D12_BOX box{ 0, 0, 0, 1024, 2048, 1 };
+        o_CL_CopyTextureRegion(cl, &dst, 2048, 0, 0, &src, &box);
+    }
+
+    b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    o_CL_ResourceBarrier(cl, 2, b);
 }
 
 static void SnapshotShadowFarIfPending(ID3D12GraphicsCommandList* cl, CmdListState* st) {
@@ -1639,6 +1681,7 @@ static void SnapshotShadowFarIfPending(ID3D12GraphicsCommandList* cl, CmdListSta
     o_CL_ResourceBarrier(cl, 1, &b1);
 
     g_shadowAtlasLastRes = atlas;
+    g_shadowAtlasLastFrame.store(g_frameIdx.load(std::memory_order_relaxed), std::memory_order_relaxed);
     g_shadowFarCacheValid.store(true, std::memory_order_release);
 }
 
@@ -1992,8 +2035,7 @@ static void STDMETHODCALLTYPE hk_CL_ClearDSV(ID3D12GraphicsCommandList* cl, D3D1
         D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil, UINT nRects, const D3D12_RECT* rects) {
     CmdListState* st = GetCLState(cl);
     // Far Shadow Cascade 1 caching / scissor-strip time-slicing on 4096x2048 D16 atlas
-    int sfm = GetShadowFarMode();
-    if (sfm != 0) {
+    if (g_opt.masterEnable.load(std::memory_order_relaxed) && g_opt.shadowFarRate.load(std::memory_order_relaxed) > 1) {
         ViewInfo vi{};
         {
             std::shared_lock<std::shared_mutex> slk(g_metaMutex);
@@ -2001,58 +2043,33 @@ static void STDMETHODCALLTYPE hk_CL_ClearDSV(ID3D12GraphicsCommandList* cl, D3D1
             if (it != g_dsvMap.end()) vi = it->second;
         }
         if (vi.width == 4096 && vi.height == 2048 && vi.resource) {
-            if (nRects > 0 && rects && rects[0].left >= 2048) {
-                if (sfm == 1) return;
-                D3D12_RECT strip = (sfm == 2) ? D3D12_RECT{ 2048, 0, 3072, 2048 } : D3D12_RECT{ 3072, 0, 4096, 2048 };
-                o_CL_ClearDSV(cl, dsv, flags, depth, stencil, 1, &strip);
-                return;
-            }
-            if (nRects == 0) {
-                if (sfm == 1) {
-                    D3D12_RECT leftHalf{ 0, 0, 2048, 2048 };
-                    o_CL_ClearDSV(cl, dsv, flags, depth, stencil, 1, &leftHalf);
-                } else if (sfm == 2) {
-                    D3D12_RECT clr{ 0, 0, 3072, 2048 };
-                    o_CL_ClearDSV(cl, dsv, flags, depth, stencil, 1, &clr);
-                } else {
-                    D3D12_RECT clrs[2] = { { 0, 0, 2048, 2048 }, { 3072, 0, 4096, 2048 } };
-                    o_CL_ClearDSV(cl, dsv, flags, depth, stencil, 2, clrs);
-                }
-                // Restore preserved Cascade 1 region from private backup if RDG aliased/swapped the atlas resource
-                if (g_shadowFarCache && vi.resource != g_shadowAtlasLastRes) {
-                    D3D12_RESOURCE_BARRIER b[2]{};
-                    b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    b[0].Transition.pResource = vi.resource;
-                    b[0].Transition.Subresource = 0;
-                    b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-                    b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-                    b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    b[1].Transition.pResource = g_shadowFarCache;
-                    b[1].Transition.Subresource = 0;
-                    b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-                    b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                    o_CL_ResourceBarrier(cl, 2, b);
-
-                    D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
-                    src.pResource = g_shadowFarCache; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; src.SubresourceIndex = 0;
-                    dst.pResource = vi.resource; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dst.SubresourceIndex = 0;
-                    if (sfm == 1) {
-                        o_CL_CopyTextureRegion(cl, &dst, 2048, 0, 0, &src, nullptr);
-                    } else if (sfm == 2) {
-                        D3D12_BOX box{ 1024, 0, 0, 2048, 2048, 1 };
-                        o_CL_CopyTextureRegion(cl, &dst, 3072, 0, 0, &src, &box);
-                    } else {
-                        D3D12_BOX box{ 0, 0, 0, 1024, 2048, 1 };
-                        o_CL_CopyTextureRegion(cl, &dst, 2048, 0, 0, &src, &box);
+            int sfm = GetShadowFarMode();
+            g_shadowAtlasLastFrame.store(g_frameIdx.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            if (sfm != 0) {
+                if (nRects > 0 && rects && rects[0].left >= 2048) {
+                    if (sfm != 1) {
+                        D3D12_RECT strip = (sfm == 2) ? D3D12_RECT{ 2048, 0, 3072, 2048 } : D3D12_RECT{ 3072, 0, 4096, 2048 };
+                        o_CL_ClearDSV(cl, dsv, flags, depth, stencil, 1, &strip);
                     }
-
-                    b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-                    b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-                    b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                    b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-                    o_CL_ResourceBarrier(cl, 2, b);
+                    // Always restore preserved Cascade 1 region from private cache (immune to RDG transient heap aliasing)
+                    RestoreShadowFarFromCache(cl, vi.resource, sfm);
+                    return;
                 }
-                return;
+                if (nRects == 0) {
+                    if (sfm == 1) {
+                        D3D12_RECT leftHalf{ 0, 0, 2048, 2048 };
+                        o_CL_ClearDSV(cl, dsv, flags, depth, stencil, 1, &leftHalf);
+                    } else if (sfm == 2) {
+                        D3D12_RECT clr{ 0, 0, 3072, 2048 };
+                        o_CL_ClearDSV(cl, dsv, flags, depth, stencil, 1, &clr);
+                    } else {
+                        D3D12_RECT clrs[2] = { { 0, 0, 2048, 2048 }, { 3072, 0, 4096, 2048 } };
+                        o_CL_ClearDSV(cl, dsv, flags, depth, stencil, 2, clrs);
+                    }
+                    // Always restore preserved Cascade 1 region from private cache (immune to RDG transient heap aliasing)
+                    RestoreShadowFarFromCache(cl, vi.resource, sfm);
+                    return;
+                }
             }
         }
     }
@@ -2909,11 +2926,11 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID) {
                            (LPCSTR)&DllMain, &hPinned);
         g_vehHandle = AddVectoredExceptionHandler(1, CrashVEH);
         HookExeIAT("XINPUT1_3.dll", "XInputGetState", 2, (void*)hk_XInputGetState, (void**)&o_XInputGetState);
-        Logf("\n================ FF7RDeckOpt v10.2 ATTACH (pid=%lu) ================\n", GetCurrentProcessId());
+        Logf("\n================ FF7RDeckOpt v10.3 ATTACH (pid=%lu) ================\n", GetCurrentProcessId());
         LoadConfigIni(hInst);
     } else if (reason == DLL_PROCESS_DETACH) {
         if (g_vehHandle) { RemoveVectoredExceptionHandler(g_vehHandle); g_vehHandle = nullptr; }
-        Logf("================ FF7RDeckOpt v10.2 DETACH (frames=%llu) ================\n",
+        Logf("================ FF7RDeckOpt v10.3 DETACH (frames=%llu) ================\n",
              (unsigned long long)g_totalPresents.load());
     }
     return TRUE;
