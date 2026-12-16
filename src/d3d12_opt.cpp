@@ -192,6 +192,10 @@ struct OptConfig {
     std::atomic<int> taaOpt{0};                   // (kept 0 = stock 5-tap Catmull-Rom)
     std::atomic<int> gtaoOpt{0};                  // PS_1400ef23: 1=2x4, 2=1x4 temporal blue-noise
     std::atomic<int> meshCullOpt{0};              // 1=wave, 2=+early-out+vis_wave+cp_cull, 3=+nodes_throttle (1/4 streaming atomics)
+    std::atomic<int> antiStutterStreaming{0};     // 1=auto-apply UE4 anti-stutter streaming CVars (amortize copies, cap 2/f, 3200MB fixed pool)
+    std::atomic<int> shadowCSMRes{0};             // 0=game default (2048), else r.Shadow.MaxCSMResolution (e.g. 1536)
+    std::atomic<int> drsMinPct{0};                // 0=game default, else r.DynamicRes.MinScreenPercentage (e.g. 55)
+    std::atomic<int> drsBudgetMs{0};              // 0=game default, else r.DynamicRes.FrameTimeBudget (e.g. 31)
 };
 
 static OptConfig g_opt;
@@ -238,13 +242,18 @@ static void LoadConfigIni(HMODULE hSelf) {
         else if (_stricmp(k, "GTAOOpt") == 0) g_opt.gtaoOpt.store(iv);
         else if (_stricmp(k, "TAAOpt") == 0) g_opt.taaOpt.store(iv);
         else if (_stricmp(k, "MeshCullOpt") == 0) g_opt.meshCullOpt.store(iv);
+        else if (_stricmp(k, "AntiStutterStreaming") == 0) g_opt.antiStutterStreaming.store(iv);
+        else if (_stricmp(k, "ShadowCSMRes") == 0) g_opt.shadowCSMRes.store(iv);
+        else if (_stricmp(k, "DRSMinPct") == 0) g_opt.drsMinPct.store(iv);
+        else if (_stricmp(k, "DRSBudgetMs") == 0) g_opt.drsBudgetMs.store(iv);
     }
     fclose(f);
-    Logf("[INI] Loaded %s: master=%d shadowFar=%d slice=%d pcf=%d tlv=%d tlvF=%d fogFull=%d fogSh=%d refl=%d ple=%d pleR=%d cs=%d gtao=%d meshCull=%d\n",
+    Logf("[INI] Loaded %s: master=%d shadowFar=%d slice=%d pcf=%d tlv=%d tlvF=%d fogFull=%d fogSh=%d refl=%d ple=%d pleR=%d cs=%d gtao=%d meshCull=%d antiStutter=%d csmRes=%d drsMin=%d drsBudget=%d\n",
          dllPath, (int)g_opt.masterEnable.load(), g_opt.shadowFarRate.load(), g_opt.shadowFarSlice.load(), g_opt.shadowPCFOpt.load(),
          g_opt.tlvRate.load(), g_opt.tlvFilterOpt.load(), g_opt.fogFullRate.load(), g_opt.fogShaderOpt.load(),
          g_opt.reflOpt.load(), g_opt.pleOpt.load(), g_opt.pleRate.load(), g_opt.contactOpt.load(),
-         g_opt.gtaoOpt.load(), g_opt.meshCullOpt.load());
+         g_opt.gtaoOpt.load(), g_opt.meshCullOpt.load(), g_opt.antiStutterStreaming.load(),
+         g_opt.shadowCSMRes.load(), g_opt.drsMinPct.load(), g_opt.drsBudgetMs.load());
 }
 static std::atomic<uint64_t> g_frameIdx{0};
 static ID3D12Device* g_device = nullptr;
@@ -1398,6 +1407,31 @@ static void ReadbackRing(uint32_t idx) {
     }
 }
 
+static void ApplyAutoCVars(uint64_t fidx) {
+    if (!g_opt.masterEnable.load(std::memory_order_relaxed)) return;
+    if (fidx < 120 || (fidx % 180) != 0) return;
+    auto ensureInt = [](const char* name, int target) {
+        if (target <= 0) return;
+        int32_t iv = 0; float fv = 0.0f;
+        if (ReadUE4CVar(name, iv, fv) && iv != target) {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%d", target);
+            if (SetUE4CVar(name, buf)) {
+                Logf("[CVAR-AUTO] %s: %d -> %d\n", name, iv, target);
+            }
+        }
+    };
+    if (g_opt.antiStutterStreaming.load(std::memory_order_relaxed) != 0) {
+        ensureInt("r.Streaming.AmortizeCPUToGPUCopy", 1);
+        ensureInt("r.Streaming.MaxNumTexturesToStreamPerFrame", 2);
+        ensureInt("r.Streaming.PoolSize", 3200);
+        ensureInt("r.Streaming.UseFixedPoolSize", 1);
+    }
+    ensureInt("r.Shadow.MaxCSMResolution", g_opt.shadowCSMRes.load(std::memory_order_relaxed));
+    ensureInt("r.DynamicRes.MinScreenPercentage", g_opt.drsMinPct.load(std::memory_order_relaxed));
+    ensureInt("r.DynamicRes.FrameTimeBudget", g_opt.drsBudgetMs.load(std::memory_order_relaxed));
+}
+
 static void PollCommandFile() {
     FILE* f = fopen(CMD_PATH, "r");
     if (!f) return;
@@ -2314,6 +2348,7 @@ static void OnPresentEnd(IDXGISwapChain* sc, double presentWaitMs) {
         g_lastLiveWriteMs = now;
     }
 
+    ApplyAutoCVars(g_frameIdx.load(std::memory_order_relaxed));
     PollCommandFile();
 }
 

@@ -20,13 +20,13 @@ Tested on **Steam Deck OLED** (Zen 2 4c/8t, 8-CU RDNA2, SteamOS, Proton 11.0, vk
 | **Vanilla Stock (`master=0`)** | 22.98 FPS | 43.52 ms | 22.98 FPS | Reference | — |
 | **FF7RDeckOpt Native Preset** (paired ABAB, 720f) | **34.28 FPS** | **29.17 ms** | **34.88 FPS** | **36.92 dB PSNR**, `0.47%` MAE | **+49.2% avg (+51.8% p50)** |
 
-### 2. Full 3-Layer 90 FPS Stack (`FF7RDeckOpt v10.4` + `OptiScaler AMD FSR 3.1.5` + `MAKO` FG)
+### 2. Full 3-Layer 90 FPS Stack (`FF7RDeckOpt v10.5` + `OptiScaler Intel XeSS` + `MAKO` FG)
 
-| Configuration | Base FPS (D3D12) | MAKO Presented Output | Visual Fidelity vs Stock | Notes |
-|---|---:|---:|---|---|
-| **No Mod (`master=0`) + FSR 3.1.5 (66%) + MAKO (`balanced`)** | 24.1–26.1 FPS (22.2 pan) | 72–78 FPS (66.5 pan) | Reference | Falls 12–24 FPS short of 90 |
-| **FF7RDeckOpt v10.4 + FSR 3.1.5 (66%) + MAKO (`balanced`)** | **26.2–32.7 FPS** (`+9%` heaviest Kalm archway → `32.7` indoors) | **79–90 FPS** (locked `90` indoors / most areas) | **Indistinguishable from stock** (`MAE 0.61` indoors vs `0.51` stock-to-stock; `MAE 1.27` plaza vs `1.44` stock-to-stock) | **Zero-artifact default (`DistanceCubeArray`-clean, every-frame shadows/fog/TLV)** |
-| **FF7RDeckOpt v10.4 + FSR 3.1.5 (Dyn 50–66%) + MAKO (`balanced`)** | 32–35 FPS | **89.9–90.0 FPS** | Clean | Optional extra headroom for heavy combat |
+| Configuration | Walking Base FPS (Kalm) | Walking 1% Low / Max Spike | MAKO Presented Output | Visual Fidelity vs Stock |
+|---|---:|---:|---:|---|
+| **No Mod (`master=0`) + FSR 3.1.5 (66%) + MAKO (`balanced`)** | 21.8 FPS (`45.8 ms`) | `14.2 FPS` / `72.9 ms` | ~65–72 FPS (90 Hz judder) | Heavy FSR 3.1.5 shimmer |
+| **FF7RDeckOpt v10.4 + FSR 3.1.5 (66%) + MAKO (`balanced 0.85`)** | 23.6 FPS (`42.3 ms`) | `14.5 FPS` / `132.8 ms` | ~71–79 FPS | Shimmering + streaming spikes |
+| **FF7RDeckOpt v10.5 + Intel XeSS (55–66%, Sharp 0.0) + MAKO (`extra-performance 0.65`)** | **27.3–28.9 FPS** (`p50: 29.1–29.6 FPS`, `32.7` indoors) | **`17.9–22.2 FPS` / `49.6–78.8 ms`** | **82–90 FPS** (`~87–90` walking, locked `90` indoors) | **Zero shimmer, zero indoor light leaks, smooth traversal** |
 
 ---
 
@@ -79,15 +79,14 @@ Every shader optimization is written as validated DXIL IR (scripts in [`scripts/
    WINEDLLOVERRIDES="d3d12=n,b" %command%
    ```
 
-### Option B: Full 90 FPS Max Quality Stack (`FF7RDeckOpt v10.4` + `OptiScaler AMD FSR 3.1.5` + `MAKO`)
+### Option B: Full 90 FPS Max Quality Stack (`FF7RDeckOpt v10.5` + `OptiScaler Intel XeSS` + `MAKO`)
 1. Install `d3d12.dll` and `presets/FF7RDeckOpt.ini` into `End/Binaries/Win64/`.
-2. Install **OptiScaler** as `dxgi.dll` in `End/Binaries/Win64/` (alongside `amd_fidelityfx_dx12.dll` / `amd_fidelityfx_upscaler_dx12.dll` / `fakenvapi.dll`) with these key settings in `OptiScaler.ini`:
-   - `[Upscalers] Dx12Upscaler=fsr31`
-   - `[FSR] Fsr4Update=false` *(avoids experimental RDNA2 INT8 FSR 4 micro-grid artifacts)*
-   - `[Sharpness] OverrideSharpness=true`, `Sharpness=0.25`
+2. Install **OptiScaler** as `dxgi.dll` in `End/Binaries/Win64/` (alongside `libxess.dll` / `fakenvapi.dll`) with these key settings in `OptiScaler.ini`:
+   - `[Upscalers] Dx12Upscaler=xess` *(Intel XeSS DP4a neural upscaler — eliminates FSR 3.1.5 foliage/shingle/railing shimmering when walking)*
+   - `[Sharpness] OverrideSharpness=true`, `Sharpness=0.0` *(zero RCAS edge shimmer)*
    - `[FrameGen] Enabled=false`, `FGInput=nofg`, `FGOutput=nofg` *(lets MAKO own Frame Generation cleanly)*
    - `[Log] LogToFile=false`
-3. Add the [`presets/mako_profile.toml`](presets/mako_profile.toml) profile to `~/.config/mako-render/conf.toml` (via **Decky-MultiFrameGen** / MAKO) and enable `"disable_hdr_exposure": true` for `final-fantasy-vii-rebirth` so FF7 Rebirth creates an SDR 8-bit swapchain where MAKO activates instead of HDR passthrough.
+3. Add the [`presets/mako_profile.toml`](presets/mako_profile.toml) profile (`mako_fg_mode = "extra-performance"`, `flow_scale = 0.65`, `gpu_headroom_percent = 0` — cuts MAKO GPU overhead from `+5.1 ms` down to `+0.38 ms`) to `~/.config/mako-render/conf.toml` and enable `"disable_hdr_exposure": true` for `final-fantasy-vii-rebirth`.
 4. Set **Steam → FINAL FANTASY VII REBIRTH → Properties → Launch Options**:
    ```bash
    WINEDLLOVERRIDES="d3d12=n,b;dxgi=n,b" SteamDeck=0 /home/deck/.local/bin/mako-run %command%
