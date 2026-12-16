@@ -182,7 +182,8 @@ struct OptConfig {
     std::atomic<int> shadowFarRate{1};            // Far shadow cascade 1 temporal cache period (1=every frame, 2..4)
     std::atomic<int> fogInjectRate{1};            // InjectCompoundLightCS temporal rate
     std::atomic<int> fogFullRate{1};              // Full 4-pass Volumetric CompoundLight temporal rate (staggered)
-    std::atomic<int> fogShaderOpt{0};             // 1=fog_ssa1, 2=fog_ssa2 (2x1), 3=full 2x1 pipeline, 4=fog_occ2 (2x1 + DistanceCubeArray)
+    std::atomic<int> fogShaderOpt{0};             // 1=fog_ssa1, 2=fog_ssa2 (2x1), 3=full 2x1 pipeline, 4=fog_occ2, 5=fog_occ2+comp_x2+integ_x2
+    std::atomic<int> shadowLODOpt{0};             // MassiveEnvironment shadow culling LOD scale: 1..3=Cas1 only (0.50/0.25/0.125), 4..6=all cascades
     std::atomic<int> shadowFarSlice{0};           // 1=scissor-strip 2-half time-slicing of Shadow Cascade 1 (lifts 1% lows)
     std::atomic<int> reflOpt{0};                  // CS_f6b2e1b7: 1..5=ssa1..5, 6=refl_occ (DistCube 5-tap), 7=refl_occ_3tap (DistCube 3-tap)
     std::atomic<int> pleOpt{0};                   // CS_397d5b24: 1=2x1 DistCube, 2=2x2 DistCube, 3=2x2 SSA, 4=2x2 DistCube + c=0.12 soft-ramp
@@ -196,6 +197,7 @@ struct OptConfig {
     std::atomic<int> shadowCSMRes{0};             // 0=game default (2048), else r.Shadow.MaxCSMResolution (e.g. 1536)
     std::atomic<int> drsMinPct{0};                // 0=game default, else r.DynamicRes.MinScreenPercentage (e.g. 55)
     std::atomic<int> drsBudgetMs{0};              // 0=game default, else r.DynamicRes.FrameTimeBudget (e.g. 31)
+    std::atomic<int> framePaceFps{0};             // 0=off, else sub-ms QPC spin-wait real-frame pacer (e.g. 30 for locked 30->90)
 };
 
 static OptConfig g_opt;
@@ -233,6 +235,7 @@ static void LoadConfigIni(HMODULE hSelf) {
         else if (_stricmp(k, "FogInjectRate") == 0) g_opt.fogInjectRate.store(std::max(1, iv));
         else if (_stricmp(k, "FogFullRate") == 0) g_opt.fogFullRate.store(std::max(1, iv));
         else if (_stricmp(k, "FogShaderOpt") == 0) g_opt.fogShaderOpt.store(iv);
+        else if (_stricmp(k, "ShadowLODOpt") == 0) g_opt.shadowLODOpt.store(iv);
         else if (_stricmp(k, "ShadowFarSlice") == 0) g_opt.shadowFarSlice.store(iv);
         else if (_stricmp(k, "ReflectionOpt") == 0) g_opt.reflOpt.store(iv);
         else if (_stricmp(k, "PLEOpt") == 0) g_opt.pleOpt.store(iv);
@@ -246,14 +249,15 @@ static void LoadConfigIni(HMODULE hSelf) {
         else if (_stricmp(k, "ShadowCSMRes") == 0) g_opt.shadowCSMRes.store(iv);
         else if (_stricmp(k, "DRSMinPct") == 0) g_opt.drsMinPct.store(iv);
         else if (_stricmp(k, "DRSBudgetMs") == 0) g_opt.drsBudgetMs.store(iv);
+        else if (_stricmp(k, "FramePaceFPS") == 0) g_opt.framePaceFps.store(iv);
     }
     fclose(f);
-    Logf("[INI] Loaded %s: master=%d shadowFar=%d slice=%d pcf=%d tlv=%d tlvF=%d fogFull=%d fogSh=%d refl=%d ple=%d pleR=%d cs=%d gtao=%d meshCull=%d antiStutter=%d csmRes=%d drsMin=%d drsBudget=%d\n",
-         dllPath, (int)g_opt.masterEnable.load(), g_opt.shadowFarRate.load(), g_opt.shadowFarSlice.load(), g_opt.shadowPCFOpt.load(),
+    Logf("[INI] Loaded %s: master=%d shadowFar=%d slice=%d pcf=%d shLOD=%d tlv=%d tlvF=%d fogFull=%d fogSh=%d refl=%d ple=%d pleR=%d cs=%d gtao=%d meshCull=%d antiStutter=%d csmRes=%d drsMin=%d drsBudget=%d pace=%d\n",
+         dllPath, (int)g_opt.masterEnable.load(), g_opt.shadowFarRate.load(), g_opt.shadowFarSlice.load(), g_opt.shadowPCFOpt.load(), g_opt.shadowLODOpt.load(),
          g_opt.tlvRate.load(), g_opt.tlvFilterOpt.load(), g_opt.fogFullRate.load(), g_opt.fogShaderOpt.load(),
          g_opt.reflOpt.load(), g_opt.pleOpt.load(), g_opt.pleRate.load(), g_opt.contactOpt.load(),
          g_opt.gtaoOpt.load(), g_opt.meshCullOpt.load(), g_opt.antiStutterStreaming.load(),
-         g_opt.shadowCSMRes.load(), g_opt.drsMinPct.load(), g_opt.drsBudgetMs.load());
+         g_opt.shadowCSMRes.load(), g_opt.drsMinPct.load(), g_opt.drsBudgetMs.load(), g_opt.framePaceFps.load());
 }
 static std::atomic<uint64_t> g_frameIdx{0};
 static ID3D12Device* g_device = nullptr;
@@ -319,33 +323,38 @@ struct ViewInfo {
     ID3D12Resource* resource = nullptr;
 };
 
-static std::shared_mutex g_metaMutex;
+static std::shared_mutex g_metaMutex;     // full PSO map (only read during GPU profiling)
+static std::shared_mutex g_optPsoMutex;   // tiny (~15-entry) optimized/tracked PSO map (zero walking writes!)
+static std::shared_mutex g_viewMutex;     // RTV/DSV view maps (isolated from PSO lookups!)
 static std::unordered_map<ID3D12PipelineState*, PSOInfo> g_psoMap;
+static std::unordered_map<ID3D12PipelineState*, PSOInfo> g_optPsoMap;
 static std::unordered_map<uint64_t, ShaderBlobEntry> g_shaderBlobs;
 static std::unordered_map<SIZE_T, ViewInfo> g_rtvMap;
 static std::unordered_map<SIZE_T, ViewInfo> g_dsvMap;
 
-static uint64_t RegisterShaderBlob(const char* stage, const D3D12_SHADER_BYTECODE& bc) {
+static bool IsTrackedOptPSO(const PSOInfo& info) {
+    for (int i = 1; i < 8; ++i) if (info.altPSO[i]) return true;
+    uint64_t h = info.isCompute ? info.csHash : info.psHash;
+    if (h == 0x3b81bfdaa35f0a85ULL || h == 0x7ce9b36d33e9f385ULL || h == 0xda9fe8cb663381a2ULL ||
+        h == 0x9defc9fb8a982276ULL || h == 0x3286f56a9b06f77dULL || h == 0x35d4ca454c893dd8ULL ||
+        h == 0x018f2e6f99d87cc8ULL || h == 0x397d5b24b450f2a8ULL) return true;
+    return false;
+}
+
+static uint64_t RegisterShaderBlob(const char* /*stage*/, const D3D12_SHADER_BYTECODE& bc) {
     if (!bc.pShaderBytecode || bc.BytecodeLength == 0) return 0;
-    uint64_t h = Fnv1a64(bc.pShaderBytecode, bc.BytecodeLength);
-    // Fast check under shared lock first
-    {
-        std::shared_lock<std::shared_mutex> slk(g_metaMutex);
-        if (g_shaderBlobs.find(h) != g_shaderBlobs.end()) return h;
-    }
-    std::unique_lock<std::shared_mutex> ulk(g_metaMutex);
-    auto& e = g_shaderBlobs[h];
-    if (e.bytecode.empty()) {
-        strncpy(e.stage, stage, 3);
-        e.stage[3] = '\0';
-        e.bytecode.assign((const uint8_t*)bc.pShaderBytecode,
-                          (const uint8_t*)bc.pShaderBytecode + bc.BytecodeLength);
-    }
-    return h;
+    // Pure hash only — do NOT allocate/copy hundreds of MB of shader bytecode into RAM or lock g_metaMutex!
+    return Fnv1a64(bc.pShaderBytecode, bc.BytecodeLength);
 }
 
 static void RegisterPSO(ID3D12PipelineState* pso, const PSOInfo& info) {
     if (!pso) return;
+    if (IsTrackedOptPSO(info)) {
+        std::unique_lock<std::shared_mutex> ulk(g_optPsoMutex);
+        g_optPsoMap[pso] = info;
+    }
+    // Only populate full 8000+ entry g_psoMap if we are actively profiling or tracing!
+    // Wait: keep lightweight insert in g_metaMutex ONLY (isolated from hot gameplay g_optPsoMutex!)
     std::unique_lock<std::shared_mutex> ulk(g_metaMutex);
     g_psoMap[pso] = info;
 }
@@ -490,6 +499,7 @@ static std::mutex g_profInitMutex;
 struct CmdListState {
     D3D12_COMMAND_LIST_TYPE type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     ID3D12PipelineState* curPSO = nullptr;
+    ID3D12PipelineState* boundPSO = nullptr;
     PSOInfo curPSOInfo{};
     uint16_t rtW = 0, rtH = 0;
     uint8_t rtFmt = 0, numRTs = 0;
@@ -538,10 +548,17 @@ static std::shared_mutex g_clMutex;
 static std::unordered_map<ID3D12GraphicsCommandList*, std::unique_ptr<CmdListState>> g_clStates;
 
 static CmdListState* GetCLState(ID3D12GraphicsCommandList* cl) {
+    thread_local ID3D12GraphicsCommandList* tl_lastCL = nullptr;
+    thread_local CmdListState* tl_lastSt = nullptr;
+    if (cl == tl_lastCL && tl_lastSt) return tl_lastSt;
     {
         std::shared_lock<std::shared_mutex> slk(g_clMutex);
         auto it = g_clStates.find(cl);
-        if (it != g_clStates.end()) return it->second.get();
+        if (it != g_clStates.end()) {
+            tl_lastCL = cl;
+            tl_lastSt = it->second.get();
+            return tl_lastSt;
+        }
     }
     std::unique_lock<std::shared_mutex> ulk(g_clMutex);
     auto& ptr = g_clStates[cl];
@@ -549,8 +566,18 @@ static CmdListState* GetCLState(ID3D12GraphicsCommandList* cl) {
         ptr = std::make_unique<CmdListState>();
         ptr->type = cl->GetType();
     }
-    return ptr.get();
+    tl_lastCL = cl;
+    tl_lastSt = ptr.get();
+    return tl_lastSt;
 }
+
+// Per-frame Spike Tracer atomic accumulators (microseconds)
+static std::atomic<uint64_t> g_frameExecUs{0};
+static std::atomic<uint64_t> g_framePsoCreateUs{0};
+static std::atomic<uint32_t> g_framePsoCreateCnt{0};
+static std::atomic<uint32_t> g_spikeFramesLeft{0};
+static FILE* g_spikeFile = nullptr;
+static double g_paceNextTargetMs = 0.0;
 
 // Per-frame global atomic counters
 static std::atomic<uint32_t> g_frameDraws{0};
@@ -1424,6 +1451,7 @@ static void ApplyAutoCVars(uint64_t fidx) {
     if (g_opt.antiStutterStreaming.load(std::memory_order_relaxed) != 0) {
         ensureInt("r.Streaming.AmortizeCPUToGPUCopy", 1);
         ensureInt("r.Streaming.MaxNumTexturesToStreamPerFrame", 2);
+        ensureInt("r.Streaming.MaxTempMemoryAllowed", 100);
         ensureInt("r.Streaming.PoolSize", 3200);
         ensureInt("r.Streaming.UseFixedPoolSize", 1);
     }
@@ -1510,6 +1538,16 @@ static void PollCommandFile() {
                     g_gpuProfArmed.store(true, std::memory_order_release);
                     Logf("[CMD] Armed 1-frame detailed GPU trace\n");
                 }
+            } else if (strcmp(cmd, "spikes") == 0) {
+                uint32_t cnt = (n >= 2) ? (uint32_t)std::max(10, atoi(arg1)) : 240;
+                if (g_spikeFile) { fclose(g_spikeFile); g_spikeFile = nullptr; }
+                g_spikeFile = fopen("Z:\\tmp\\ff7r_spikes.txt", "w");
+                if (g_spikeFile) {
+                    fprintf(g_spikeFile, "# frame dt_ms present_ms exec_ms pso_ms pso_cnt copies draws dispatches\n");
+                    fflush(g_spikeFile);
+                }
+                g_spikeFramesLeft.store(cnt, std::memory_order_release);
+                Logf("[CMD] Armed SpikeTracer for %u frames -> Z:\\tmp\\ff7r_spikes.txt\n", cnt);
             } else if (strcmp(cmd, "opt") == 0 && n >= 3) {
                 if (strcmp(arg1, "master") == 0) g_opt.masterEnable.store(atoi(arg2) != 0);
                 else if (strcmp(arg1, "skip") == 0) g_opt.diagSkipHash.store(strtoull(arg2, nullptr, 16));
@@ -1532,9 +1570,11 @@ static void PollCommandFile() {
                 else if (strcmp(arg1, "ple_rate") == 0) g_opt.pleRate.store(std::max(1, atoi(arg2)));
                 else if (strcmp(arg1, "contact_opt") == 0) g_opt.contactOpt.store(atoi(arg2));
                 else if (strcmp(arg1, "shadow_pcf") == 0) g_opt.shadowPCFOpt.store(atoi(arg2));
+                else if (strcmp(arg1, "shadow_lod") == 0) g_opt.shadowLODOpt.store(atoi(arg2));
                 else if (strcmp(arg1, "taa") == 0) g_opt.taaOpt.store(atoi(arg2));
                 else if (strcmp(arg1, "gtao") == 0) g_opt.gtaoOpt.store(atoi(arg2));
                 else if (strcmp(arg1, "mesh_cull") == 0) g_opt.meshCullOpt.store(atoi(arg2));
+                else if (strcmp(arg1, "pace") == 0) { g_opt.framePaceFps.store(atoi(arg2)); g_paceNextTargetMs = 0.0; }
                 else if (strcmp(arg1, "all") == 0) {
                     int on = atoi(arg2);
                     g_opt.masterEnable.store(true);
@@ -1780,11 +1820,18 @@ static bool ShouldSkipCurrentPass(CmdListState* st, uint8_t opType) {
 static HRESULT STDMETHODCALLTYPE hk_CL_Reset(ID3D12GraphicsCommandList* cl, ID3D12CommandAllocator* alloc, ID3D12PipelineState* pso) {
     CmdListState* st = GetCLState(cl);
     st->curPSO = pso;
+    st->boundPSO = pso;
     st->curPSOInfo = PSOInfo{};
     if (pso) {
-        std::shared_lock<std::shared_mutex> slk(g_metaMutex);
-        auto it = g_psoMap.find(pso);
-        if (it != g_psoMap.end()) st->curPSOInfo = it->second;
+        if (g_gpuProfArmed.load(std::memory_order_relaxed) || g_traceArmed.load(std::memory_order_relaxed)) {
+            std::shared_lock<std::shared_mutex> slk(g_metaMutex);
+            auto it = g_psoMap.find(pso);
+            if (it != g_psoMap.end()) st->curPSOInfo = it->second;
+        } else {
+            std::shared_lock<std::shared_mutex> slk(g_optPsoMutex);
+            auto it = g_optPsoMap.find(pso);
+            if (it != g_optPsoMap.end()) st->curPSOInfo = it->second;
+        }
     }
     st->spanOpen = false;
     st->rtW = st->rtH = 0; st->rtFmt = 0; st->numRTs = 0;
@@ -1846,7 +1893,7 @@ static void STDMETHODCALLTYPE hk_CL_RSSetScissorRects(ID3D12GraphicsCommandList*
     o_CL_RSSetScissorRects(cl, n, rects);
 }
 
-static ID3D12PipelineState* SelectOptPSO(const PSOInfo& info, ID3D12PipelineState* orig) {
+static ID3D12PipelineState* SelectOptPSO(const PSOInfo& info, ID3D12PipelineState* orig, float vpX = 0.0f) {
     if (!g_opt.masterEnable.load(std::memory_order_relaxed)) return orig;
     if (info.isCompute) {
         if (info.csHash == 0xf6b2e1b7c2560babULL) {
@@ -1857,11 +1904,18 @@ static ID3D12PipelineState* SelectOptPSO(const PSOInfo& info, ID3D12PipelineStat
             if (v >= 1 && v <= 4 && info.altPSO[v]) return info.altPSO[v];
         } else if (info.csHash == 0x9defc9fb8a982276ULL) {
             int v = g_opt.fogShaderOpt.load(std::memory_order_relaxed);
-            int slot = (v == 4) ? 3 : ((v >= 2) ? 2 : v);
+            int slot = (v == 4 || v == 5) ? 3 : ((v >= 2) ? 2 : v);
             if (slot >= 1 && slot <= 3 && info.altPSO[slot]) return info.altPSO[slot];
         } else if (info.csHash == 0x3286f56a9b06f77dULL || info.csHash == 0x35d4ca454c893dd8ULL) {
             int v = g_opt.fogShaderOpt.load(std::memory_order_relaxed);
-            if (v == 3 && info.altPSO[1]) return info.altPSO[1];
+            if ((v == 3 || v == 5) && info.altPSO[1]) return info.altPSO[1];
+        } else if (info.csHash == 0xe8837f170379257cULL || info.csHash == 0x4e717c2272eb8148ULL || info.csHash == 0x9e15e8985ed45ecbULL) {
+            int v = g_opt.shadowLODOpt.load(std::memory_order_relaxed);
+            if (v >= 1 && v <= 6) {
+                bool apply = (v >= 4) || (vpX >= 512.0f);
+                int slot = (v >= 4) ? (v - 3) : v;
+                if (apply && slot >= 1 && slot <= 3 && info.altPSO[slot]) return info.altPSO[slot];
+            }
         } else if (info.csHash == 0xdbbac30a85e6722aULL) {
             int v = g_opt.meshCullOpt.load(std::memory_order_relaxed);
             int slot = (v >= 2) ? 2 : v;
@@ -1895,28 +1949,47 @@ static void STDMETHODCALLTYPE hk_CL_SetPipelineState(ID3D12GraphicsCommandList* 
     CmdListState* st = GetCLState(cl);
     if (st->spanOpen && st->curPSO != pso) CloseSpan(cl, st);
     st->curPSO = pso;
+    st->boundPSO = pso;
     st->curPSOInfo = PSOInfo{};
     ID3D12PipelineState* actual = pso;
     if (pso) {
-        std::shared_lock<std::shared_mutex> slk(g_metaMutex);
-        auto it = g_psoMap.find(pso);
-        if (it != g_psoMap.end()) {
-            st->curPSOInfo = it->second;
-            actual = SelectOptPSO(it->second, pso);
+        if (g_gpuProfArmed.load(std::memory_order_relaxed) || g_traceArmed.load(std::memory_order_relaxed)) {
+            std::shared_lock<std::shared_mutex> slk(g_metaMutex);
+            auto it = g_psoMap.find(pso);
+            if (it != g_psoMap.end()) {
+                st->curPSOInfo = it->second;
+                actual = SelectOptPSO(it->second, pso, st->vpX);
+            }
+        } else {
+            // Fast-path: lookup tiny (~15-entry) lock-contention-free g_optPsoMap!
+            std::shared_lock<std::shared_mutex> slk(g_optPsoMutex);
+            auto it = g_optPsoMap.find(pso);
+            if (it != g_optPsoMap.end()) {
+                st->curPSOInfo = it->second;
+                actual = SelectOptPSO(it->second, pso, st->vpX);
+            }
         }
     }
+    st->boundPSO = actual;
     o_CL_SetPipelineState(cl, actual);
 }
 
 static void STDMETHODCALLTYPE hk_CL_OMSetRenderTargets(ID3D12GraphicsCommandList* cl, UINT numRTs,
         const D3D12_CPU_DESCRIPTOR_HANDLE* pRTVs, BOOL singleHandle, const D3D12_CPU_DESCRIPTOR_HANDLE* pDSV) {
+    bool needViews = g_gpuProfArmed.load(std::memory_order_relaxed) ||
+                     g_traceArmed.load(std::memory_order_relaxed) ||
+                     g_opt.shadowFarRate.load(std::memory_order_relaxed) > 1;
+    if (!needViews) {
+        o_CL_OMSetRenderTargets(cl, numRTs, pRTVs, singleHandle, pDSV);
+        return;
+    }
     CmdListState* st = GetCLState(cl);
     if (st->spanOpen) CloseSpan(cl, st);
     // If leaving 4096x2048 shadow atlas after rendering Cascade 1, snapshot Cascade 1 into private cache!
     ID3D12Resource* newDsvRes = nullptr;
     uint16_t newDsvW = 0, newDsvH = 0; uint8_t newDsvFmt = 0;
     {
-        std::shared_lock<std::shared_mutex> slk(g_metaMutex);
+        std::shared_lock<std::shared_mutex> slk(g_viewMutex);
         if (pDSV) {
             auto it = g_dsvMap.find(pDSV->ptr);
             if (it != g_dsvMap.end()) {
@@ -1987,12 +2060,12 @@ static void STDMETHODCALLTYPE hk_CL_Dispatch(ID3D12GraphicsCommandList* cl, UINT
             }
         } else if (st->curPSOInfo.csHash == 0x9defc9fb8a982276ULL) {
             int fv = g_opt.fogShaderOpt.load(std::memory_order_relaxed);
-            if (((fv == 2 || fv == 3) && st->curPSOInfo.altPSO[2]) || (fv == 4 && st->curPSOInfo.altPSO[3])) {
+            if (((fv == 2 || fv == 3) && st->curPSOInfo.altPSO[2]) || ((fv == 4 || fv == 5) && st->curPSOInfo.altPSO[3])) {
                 x = (x + 1) / 2;
             }
         } else if (st->curPSOInfo.csHash == 0x3286f56a9b06f77dULL || st->curPSOInfo.csHash == 0x35d4ca454c893dd8ULL) {
             int fv = g_opt.fogShaderOpt.load(std::memory_order_relaxed);
-            if (fv == 3 && st->curPSOInfo.altPSO[1]) {
+            if ((fv == 3 || fv == 5) && st->curPSOInfo.altPSO[1]) {
                 x = (x + 1) / 2;
             }
         }
@@ -2027,6 +2100,15 @@ static void STDMETHODCALLTYPE hk_CL_ExecuteIndirect(ID3D12GraphicsCommandList* c
         UINT maxCnt, ID3D12Resource* argBuf, UINT64 argOff, ID3D12Resource* cntBuf, UINT64 cntOff) {
     CmdListState* st = GetCLState(cl);
     if (ShouldSkipCurrentPass(st, 3)) return;
+    if (st->curPSO && (st->curPSOInfo.csHash == 0xe8837f170379257cULL ||
+                       st->curPSOInfo.csHash == 0x4e717c2272eb8148ULL ||
+                       st->curPSOInfo.csHash == 0x9e15e8985ed45ecbULL)) {
+        ID3D12PipelineState* want = SelectOptPSO(st->curPSOInfo, st->curPSO, st->vpX);
+        if (want != st->boundPSO) {
+            st->boundPSO = want;
+            o_CL_SetPipelineState(cl, want);
+        }
+    }
     st->execIndirects++;
     if (g_traceArmed.load(std::memory_order_relaxed)) {
         uint32_t ts0; RecordTraceBegin(cl, st, 3, maxCnt, (uint32_t)argOff, cntBuf ? 1u : 0u, ts0);
@@ -2072,7 +2154,7 @@ static void STDMETHODCALLTYPE hk_CL_ClearDSV(ID3D12GraphicsCommandList* cl, D3D1
     if (g_opt.masterEnable.load(std::memory_order_relaxed) && g_opt.shadowFarRate.load(std::memory_order_relaxed) > 1) {
         ViewInfo vi{};
         {
-            std::shared_lock<std::shared_mutex> slk(g_metaMutex);
+            std::shared_lock<std::shared_mutex> slk(g_viewMutex);
             auto it = g_dsvMap.find(dsv.ptr);
             if (it != g_dsvMap.end()) vi = it->second;
         }
@@ -2114,6 +2196,10 @@ static void STDMETHODCALLTYPE hk_CL_ClearDSV(ID3D12GraphicsCommandList* cl, D3D1
 }
 
 static void STDMETHODCALLTYPE hk_CL_ResourceBarrier(ID3D12GraphicsCommandList* cl, UINT n, const D3D12_RESOURCE_BARRIER* b) {
+    if (!g_gpuProfArmed.load(std::memory_order_relaxed) && !g_traceArmed.load(std::memory_order_relaxed) && !g_sess.benchActive) {
+        o_CL_ResourceBarrier(cl, n, b);
+        return;
+    }
     CmdListState* st = GetCLState(cl);
     st->barriers += n;
     if (st->spanOpen) CloseSpan(cl, st);
@@ -2121,6 +2207,10 @@ static void STDMETHODCALLTYPE hk_CL_ResourceBarrier(ID3D12GraphicsCommandList* c
 }
 
 static void STDMETHODCALLTYPE hk_CL_BeginEvent(ID3D12GraphicsCommandList* cl, UINT meta, const void* data, UINT size) {
+    if (!g_gpuProfArmed.load(std::memory_order_relaxed) && !g_traceArmed.load(std::memory_order_relaxed) && !g_logEventsNextFrame) {
+        o_CL_BeginEvent(cl, meta, data, size);
+        return;
+    }
     CmdListState* st = GetCLState(cl);
     std::string name;
     if (data && size > 0) {
@@ -2145,6 +2235,10 @@ static void STDMETHODCALLTYPE hk_CL_BeginEvent(ID3D12GraphicsCommandList* cl, UI
 }
 
 static void STDMETHODCALLTYPE hk_CL_EndEvent(ID3D12GraphicsCommandList* cl) {
+    if (!g_gpuProfArmed.load(std::memory_order_relaxed) && !g_traceArmed.load(std::memory_order_relaxed) && !g_logEventsNextFrame) {
+        o_CL_EndEvent(cl);
+        return;
+    }
     CmdListState* st = GetCLState(cl);
     if (!st->eventStack.empty()) st->eventStack.pop_back();
     o_CL_EndEvent(cl);
@@ -2188,16 +2282,18 @@ static void HookCommandList(ID3D12GraphicsCommandList* cl) {
 // ============================================================================
 
 static void STDMETHODCALLTYPE hk_CQ_ExecuteCommandLists(ID3D12CommandQueue* cq, UINT num, ID3D12CommandList* const* lists) {
-    D3D12_COMMAND_QUEUE_DESC d = SafeGetQueueDesc(cq);
-    if (d.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-        if (!g_directQueue) g_directQueue = cq;
-        g_frameDirectSubmits.fetch_add(1, std::memory_order_relaxed);
-    } else if (d.Type == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
-        if (!g_computeQueue) g_computeQueue = cq;
-        g_frameComputeSubmits.fetch_add(1, std::memory_order_relaxed);
+    if (!g_directQueue) {
+        D3D12_COMMAND_QUEUE_DESC d = SafeGetQueueDesc(cq);
+        if (d.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) g_directQueue = cq;
+        else if (d.Type == D3D12_COMMAND_LIST_TYPE_COMPUTE && !g_computeQueue) g_computeQueue = cq;
     }
+    if (cq == g_directQueue) g_frameDirectSubmits.fetch_add(1, std::memory_order_relaxed);
+    else if (cq == g_computeQueue) g_frameComputeSubmits.fetch_add(1, std::memory_order_relaxed);
     g_frameCmdLists.fetch_add(num, std::memory_order_relaxed);
+    double t0 = NowMs();
     o_CQ_ExecuteCommandLists(cq, num, lists);
+    double dt = NowMs() - t0;
+    if (dt > 0.0) g_frameExecUs.fetch_add((uint64_t)(dt * 1000.0), std::memory_order_relaxed);
 }
 
 static void OnPresentBegin(IDXGISwapChain* sc) {
@@ -2328,7 +2424,7 @@ static void OnPresentEnd(IDXGISwapChain* sc, double presentWaitMs) {
         }
     }
 
-    if (now - g_lastLiveWriteMs >= 1000.0) {
+    if ((g_sess.benchActive || g_sess.gpuActive) && now - g_lastLiveWriteMs >= 1000.0) {
         double fps = (g_liveFrameTimeSum > 0.01) ? (1000.0 * g_liveFrameCount / g_liveFrameTimeSum) : 0.0;
         FILE* lf = fopen(LIVE_PATH, "w");
         if (lf) {
@@ -2348,12 +2444,48 @@ static void OnPresentEnd(IDXGISwapChain* sc, double presentWaitMs) {
         g_lastLiveWriteMs = now;
     }
 
+    // SpikeTracer per-frame logging (captures EVERY frame during spikes <N>)
+    double execMs = g_frameExecUs.exchange(0, std::memory_order_relaxed) / 1000.0;
+    double psoMs  = g_framePsoCreateUs.exchange(0, std::memory_order_relaxed) / 1000.0;
+    uint32_t psoCnt = g_framePsoCreateCnt.exchange(0, std::memory_order_relaxed);
+    uint32_t spLeft = g_spikeFramesLeft.load(std::memory_order_relaxed);
+    if (spLeft > 0) {
+        if (g_spikeFile && ft > 0.0) {
+            fprintf(g_spikeFile, "%llu %.3f %.3f %.3f %.3f %u %u %u %u\n",
+                    (unsigned long long)frameNum, ft, presentWaitMs, execMs, psoMs, psoCnt, cp, d, cs);
+        }
+        if (g_spikeFramesLeft.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            if (g_spikeFile) { fclose(g_spikeFile); g_spikeFile = nullptr; }
+            Logf("[SPIKES] Completed SpikeTracer -> Z:\\tmp\\ff7r_spikes.txt\n");
+        }
+    }
+
     ApplyAutoCVars(g_frameIdx.load(std::memory_order_relaxed));
     PollCommandFile();
 }
 
+static void PrecisionFramePace() {
+    int paceFps = g_opt.framePaceFps.load(std::memory_order_relaxed);
+    if (paceFps <= 0) { g_paceNextTargetMs = 0.0; return; }
+    double targetMs = 1000.0 / (double)paceFps;
+    double now = NowMs();
+    if (g_paceNextTargetMs <= 0.0 || now >= g_paceNextTargetMs) {
+        // Never emit a short catch-up frame after a late frame (prevents 46ms -> 20ms -> 56ms swapchain oscillation)
+        g_paceNextTargetMs = now + targetMs;
+        return;
+    }
+    while (now < g_paceNextTargetMs) {
+        double rem = g_paceNextTargetMs - now;
+        if (rem > 1.5) Sleep(1);
+        else YieldProcessor();
+        now = NowMs();
+    }
+    g_paceNextTargetMs += targetMs;
+}
+
 static HRESULT STDMETHODCALLTYPE hk_SC_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     OnPresentBegin(sc);
+    PrecisionFramePace();
     double t0 = NowMs();
     HRESULT hr = o_SC_Present(sc, sync, flags);
     double t1 = NowMs();
@@ -2363,6 +2495,7 @@ static HRESULT STDMETHODCALLTYPE hk_SC_Present(IDXGISwapChain* sc, UINT sync, UI
 
 static HRESULT STDMETHODCALLTYPE hk_SC_Present1(IDXGISwapChain1* sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* params) {
     OnPresentBegin(sc);
+    PrecisionFramePace();
     double t0 = NowMs();
     HRESULT hr = o_SC_Present1(sc, sync, flags, params);
     double t1 = NowMs();
@@ -2524,6 +2657,24 @@ static int GetOptVariantsForHash(uint64_t hash, bool isCompute, OptShaderVariant
         if (hash == 0x35d4ca454c893dd8ULL) {
             out[0] = { 1, kDXIL_fog_integ_x2, kDXIL_fog_integ_x2_Size, "fog_integ_x2" };
             return 1;
+        }
+        if (hash == 0xe8837f170379257cULL) {
+            out[0] = { 1, kDXIL_sh_nodes_050, kDXIL_sh_nodes_050_Size, "sh_nodes_050" };
+            out[1] = { 2, kDXIL_sh_nodes_025, kDXIL_sh_nodes_025_Size, "sh_nodes_025" };
+            out[2] = { 3, kDXIL_sh_nodes_012, kDXIL_sh_nodes_012_Size, "sh_nodes_012" };
+            return 3;
+        }
+        if (hash == 0x4e717c2272eb8148ULL) {
+            out[0] = { 1, kDXIL_sh_batch_050, kDXIL_sh_batch_050_Size, "sh_batch_050" };
+            out[1] = { 2, kDXIL_sh_batch_025, kDXIL_sh_batch_025_Size, "sh_batch_025" };
+            out[2] = { 3, kDXIL_sh_batch_012, kDXIL_sh_batch_012_Size, "sh_batch_012" };
+            return 3;
+        }
+        if (hash == 0x9e15e8985ed45ecbULL) {
+            out[0] = { 1, kDXIL_sh_mesh_050, kDXIL_sh_mesh_050_Size, "sh_mesh_050" };
+            out[1] = { 2, kDXIL_sh_mesh_025, kDXIL_sh_mesh_025_Size, "sh_mesh_025" };
+            out[2] = { 3, kDXIL_sh_mesh_012, kDXIL_sh_mesh_012_Size, "sh_mesh_012" };
+            return 3;
         }
     } else {
         if (hash == 0x1400ef2327ab1fb1ULL) {
@@ -2696,7 +2847,11 @@ static HRESULT STDMETHODCALLTYPE hk_PL_LoadCompute(ID3D12PipelineLibrary* pl, LP
 
 static HRESULT STDMETHODCALLTYPE hk_PL_LoadPipeline(ID3D12PipelineLibrary1* pl, LPCWSTR name,
         const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** ppPSO) {
+    double t0 = NowMs();
     HRESULT hr = o_PL_LoadPipeline(pl, name, desc, riid, ppPSO);
+    double dt = NowMs() - t0;
+    g_framePsoCreateUs.fetch_add((uint64_t)(dt * 1000.0), std::memory_order_relaxed);
+    g_framePsoCreateCnt.fetch_add(1, std::memory_order_relaxed);
     if (SUCCEEDED(hr) && ppPSO && *ppPSO) {
         PSOInfo info = ParseStreamDesc(desc);
         ID3D12Device2* d2 = nullptr;
@@ -2724,7 +2879,11 @@ static HRESULT STDMETHODCALLTYPE hk_Dev_CreateCommandQueue(ID3D12Device* dev, co
 }
 
 static HRESULT STDMETHODCALLTYPE hk_Dev_CreateGraphicsPSO(ID3D12Device* dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID riid, void** ppPSO) {
+    double t0 = NowMs();
     HRESULT hr = o_Dev_CreateGraphicsPSO(dev, desc, riid, ppPSO);
+    double dt = NowMs() - t0;
+    g_framePsoCreateUs.fetch_add((uint64_t)(dt * 1000.0), std::memory_order_relaxed);
+    g_framePsoCreateCnt.fetch_add(1, std::memory_order_relaxed);
     if (SUCCEEDED(hr) && ppPSO && *ppPSO) {
         PSOInfo info = MakeGraphicsPSOInfo(desc);
         TryBuildGraphicsAltPSO(dev, desc, info);
@@ -2734,7 +2893,11 @@ static HRESULT STDMETHODCALLTYPE hk_Dev_CreateGraphicsPSO(ID3D12Device* dev, con
 }
 
 static HRESULT STDMETHODCALLTYPE hk_Dev_CreateComputePSO(ID3D12Device* dev, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID riid, void** ppPSO) {
+    double t0 = NowMs();
     HRESULT hr = o_Dev_CreateComputePSO(dev, desc, riid, ppPSO);
+    double dt = NowMs() - t0;
+    g_framePsoCreateUs.fetch_add((uint64_t)(dt * 1000.0), std::memory_order_relaxed);
+    g_framePsoCreateCnt.fetch_add(1, std::memory_order_relaxed);
     if (SUCCEEDED(hr) && ppPSO && *ppPSO) {
         PSOInfo info = MakeComputePSOInfo(desc);
         TryBuildComputeAltPSO(dev, desc, info);
@@ -2744,7 +2907,11 @@ static HRESULT STDMETHODCALLTYPE hk_Dev_CreateComputePSO(ID3D12Device* dev, cons
 }
 
 static HRESULT STDMETHODCALLTYPE hk_Dev_CreatePipelineState(ID3D12Device2* dev, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** ppPSO) {
+    double t0 = NowMs();
     HRESULT hr = o_Dev_CreatePipelineState(dev, desc, riid, ppPSO);
+    double dt = NowMs() - t0;
+    g_framePsoCreateUs.fetch_add((uint64_t)(dt * 1000.0), std::memory_order_relaxed);
+    g_framePsoCreateCnt.fetch_add(1, std::memory_order_relaxed);
     if (SUCCEEDED(hr) && ppPSO && *ppPSO) {
         PSOInfo info = ParseStreamDesc(desc);
         TryBuildStreamAltPSO(dev, desc, info);
@@ -2797,45 +2964,47 @@ static HRESULT STDMETHODCALLTYPE hk_Dev_CreateCommandList1(ID3D12Device4* dev, U
 static void STDMETHODCALLTYPE hk_Dev_CreateRTV(ID3D12Device* dev, ID3D12Resource* res,
         const D3D12_RENDER_TARGET_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     o_Dev_CreateRTV(dev, res, desc, dest);
-    if (res) {
-        D3D12_RESOURCE_DESC rd = SafeGetResourceDesc(res);
-        uint32_t mip = 0;
-        DXGI_FORMAT fmt = rd.Format;
-        if (desc) {
-            if (desc->Format != DXGI_FORMAT_UNKNOWN) fmt = desc->Format;
-            if (desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D) mip = desc->Texture2D.MipSlice;
-            else if (desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY) mip = desc->Texture2DArray.MipSlice;
-        }
-        ViewInfo vi{};
-        vi.width = std::max<uint32_t>(1, (uint32_t)(rd.Width >> mip));
-        vi.height = std::max<uint32_t>(1, rd.Height >> mip);
-        vi.format = fmt;
-        vi.resource = res;
-        std::unique_lock<std::shared_mutex> ulk(g_metaMutex);
-        g_rtvMap[dest.ptr] = vi;
+    if (!res) return;
+    if (!g_gpuProfArmed.load(std::memory_order_relaxed) && !g_traceArmed.load(std::memory_order_relaxed) &&
+        g_opt.shadowFarRate.load(std::memory_order_relaxed) <= 1) return;
+    D3D12_RESOURCE_DESC rd = SafeGetResourceDesc(res);
+    uint32_t mip = 0;
+    DXGI_FORMAT fmt = rd.Format;
+    if (desc) {
+        if (desc->Format != DXGI_FORMAT_UNKNOWN) fmt = desc->Format;
+        if (desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D) mip = desc->Texture2D.MipSlice;
+        else if (desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY) mip = desc->Texture2DArray.MipSlice;
     }
+    ViewInfo vi{};
+    vi.width = std::max<uint32_t>(1, (uint32_t)(rd.Width >> mip));
+    vi.height = std::max<uint32_t>(1, rd.Height >> mip);
+    vi.format = fmt;
+    vi.resource = res;
+    std::unique_lock<std::shared_mutex> ulk(g_viewMutex);
+    g_rtvMap[dest.ptr] = vi;
 }
 
 static void STDMETHODCALLTYPE hk_Dev_CreateDSV(ID3D12Device* dev, ID3D12Resource* res,
         const D3D12_DEPTH_STENCIL_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     o_Dev_CreateDSV(dev, res, desc, dest);
-    if (res) {
-        D3D12_RESOURCE_DESC rd = SafeGetResourceDesc(res);
-        uint32_t mip = 0;
-        DXGI_FORMAT fmt = rd.Format;
-        if (desc) {
-            if (desc->Format != DXGI_FORMAT_UNKNOWN) fmt = desc->Format;
-            if (desc->ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D) mip = desc->Texture2D.MipSlice;
-            else if (desc->ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY) mip = desc->Texture2DArray.MipSlice;
-        }
-        ViewInfo vi{};
-        vi.width = std::max<uint32_t>(1, (uint32_t)(rd.Width >> mip));
-        vi.height = std::max<uint32_t>(1, rd.Height >> mip);
-        vi.format = fmt;
-        vi.resource = res;
-        std::unique_lock<std::shared_mutex> ulk(g_metaMutex);
-        g_dsvMap[dest.ptr] = vi;
+    if (!res) return;
+    if (!g_gpuProfArmed.load(std::memory_order_relaxed) && !g_traceArmed.load(std::memory_order_relaxed) &&
+        g_opt.shadowFarRate.load(std::memory_order_relaxed) <= 1) return;
+    D3D12_RESOURCE_DESC rd = SafeGetResourceDesc(res);
+    uint32_t mip = 0;
+    DXGI_FORMAT fmt = rd.Format;
+    if (desc) {
+        if (desc->Format != DXGI_FORMAT_UNKNOWN) fmt = desc->Format;
+        if (desc->ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D) mip = desc->Texture2D.MipSlice;
+        else if (desc->ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY) mip = desc->Texture2DArray.MipSlice;
     }
+    ViewInfo vi{};
+    vi.width = std::max<uint32_t>(1, (uint32_t)(rd.Width >> mip));
+    vi.height = std::max<uint32_t>(1, rd.Height >> mip);
+    vi.format = fmt;
+    vi.resource = res;
+    std::unique_lock<std::shared_mutex> ulk(g_viewMutex);
+    g_dsvMap[dest.ptr] = vi;
 }
 
 static void HookDevice(ID3D12Device* dev) {
