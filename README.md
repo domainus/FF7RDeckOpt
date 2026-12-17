@@ -3,6 +3,7 @@
 Low-level D3D12 proxy, DXIL shader bytecode optimizer, and GPU/CPU frame profiler for **FINAL FANTASY VII REBIRTH** (`ff7rebirth_.exe`, Steam AppID `2909400`), engineered specifically for **Steam Deck OLED** (Proton + vkd3d-proton / RADV).
 
 - **+49.2% pure-native High FPS** (`22.98 → 34.28 FPS`, `p50: 34.88 FPS`, `36.92 dB PSNR`, `0.47% MAE`) at native `1280×720` High with zero upscaling and zero frame generation.
+- **Crisp 52–58 FPS ANR FG 2× Stack (`v10.7`)** — pairs **Decky-MultiFrameGen's Apex Neural Rendering FG (ANR FG 2×)** with **Intel XeSS v2.0.2 DP4a** (`60–66%` DRS, `768×432–856×480 → 1280×720`) + **Depth-Aware Sharpening (`0.45`)** and `BalancedQualityCVars=1` (runtime UE4 CVar injector disabling motion blur and trimming heavy post-process/shadow overhead that FF7R's Shipping build ignores in `Engine.ini`). Delivers **`57.1 FPS` standing (`p50: 57.8 FPS`, `1% low: 51.8 FPS`)** and **`52.4 FPS` avg / `56.3 FPS` median actively walking** in Kalm (`max 38.3 ms`, zero >40 ms spikes, zero blur, zero visual artifacts).
 - **Locked 90 FPS Max Quality, Anti-Stutter Stack (`v10.6`)** — stacks cleanly alongside **OptiScaler (`dxgi.dll`, Intel XeSS 2.x DP4a, `Sharpness=0.0`)** and **Decky-MultiFrameGen (`MAKO` `extra-performance 0.65`)** with zero-lock D3D12 hooks, watertight shadow-only MassiveEnvironment DAG LOD (`ShadowLODOpt=3`), `VKD3D_CONFIG=no_upload_hvv`, and an oscillation-free sub-ms QPC 30 FPS pacer (`30.00 → 90.00 FPS` MAKO 3×) — slashing walking frame-time stddev by **~5–6×** (`~12 ms → 2.0–2.5 ms`), worst walking spikes by **~65%** (`132.8 ms → 41.9–47.3 ms`), and holding **85.8% of actively walking frames flat at 33.33 ms** (`MAKO 90 Hz requested_interval_sd = 0.06 ms` stationary / `0.82 ms` walking, `0` multiplier changes, `0` timeouts) with **zero visual regressions**.
 - **In-place COM vtable hooks & DLL pinning** — never modifies `ff7rebirth_.exe` on disk; pins itself safely against OptiScaler's `LoadLibrary/FreeLibrary` startup probe; zero COM wrapper overhead.
 - **Live A/B toggler & hardware D3D12 timestamp profiler** — every shader optimization, temporal cache rate, and UE4 CVar can be toggled live via `FF7RDeckOpt.ini` or runtime command file.
@@ -28,6 +29,14 @@ Tested on **Steam Deck OLED** (Zen 2 4c/8t, 8-CU RDNA2, SteamOS, Proton 11.0, vk
 | **FF7RDeckOpt v10.4 + FSR 3.1.5 (66%) + MAKO (`balanced 0.85`) + low-latency** | 23.6 FPS (`40.1 ms`) | `60.3 ms` / `14.5 FPS` / `132.8 ms` | `~12.0 ms` / `<15%` | ~71–79 FPS | Shimmering + streaming/eviction spikes |
 | **FF7RDeckOpt v10.5 + Intel XeSS + MAKO (`extra-perf 0.65`)** | 27.3–28.9 FPS (`34.0 ms`) | `48.1 ms` / `17.9–22.2 FPS` / `57–78 ms` | `~6.0 ms` | 82–87 FPS walking | Zero shimmer, zero indoor light leaks |
 | **FF7RDeckOpt v10.6 (Zero-Lock + `ShadowLODOpt=3` + `VKD3D no_upload_hvv` + `FramePaceFPS=30`) + XeSS 55–66% + MAKO (`extra-perf 0.65`, no low-latency)** | **29.2–30.0 FPS (`p50: 33.33 ms` exact!)** | **`36.5–40.4 ms` / `22.0–25.3 FPS` / `41.9–47.3 ms`** | **`2.02–2.49 ms` / `73.8–85.8%`** | **`90.00 FPS` (`sd=0.06 ms`) standing, `87.1–90.0 FPS` (`sd=0.82 ms`, `gen_chg=0`, `timeouts=0`) walking!** | **Zero shimmer, zero indoor light leaks, zero shadow sliding, zero Title strobe** |
+
+### 3. Crisp 60 FPS ANR FG 2× Stack (`FF7RDeckOpt v10.7` + `Intel XeSS v2.0.2` + `Apex Neural Rendering FG`)
+
+| Scenario (Cold Boot in Kalm, `60 Hz` Steam Deck OLED) | Avg FPS (`p50`) | `1% Low` / Max Frame | ANR FG GPU Cost (`portable`) | Visual Fidelity |
+|---|---:|---:|---:|---|
+| **Stock ANR FG install (no `d3d12=n,b`, 30fps cap, TAA 50%, Med/Low tex, `LogLevel=5`)** | ~28.3 FPS (`14.8` real) | `66.7+ ms` | Trace-log disk stalls | Extremely blurry & laggy |
+| **FF7RDeckOpt v10.7 (`FF7RDeckOpt_anrfg.ini`) + XeSS v2.0.2 (`60–66%`, DA Sharpness `0.45`) + ANR FG 2× — Standing (180f)** | **57.11 FPS (`57.78 FPS`)** | **`51.78 FPS` / `26.37 ms`** | **`6.00 ms`** (`0` errors) | Crisp High textures, zero blur/shimmer/artifacts |
+| **FF7RDeckOpt v10.7 (`FF7RDeckOpt_anrfg.ini`) + XeSS v2.0.2 (`60–66%`, DA Sharpness `0.45`) + ANR FG 2× — Walking + Camera Pan (300f)** | **52.38 FPS (`56.33 FPS`)** | **`29.86 FPS` / `38.30 ms` (`0` frames >40 ms)** | **`6.00 ms`** (`0` errors) | Crisp High textures, zero blur/shimmer/artifacts |
 
 ---
 
@@ -99,6 +108,26 @@ Every shader optimization is written as validated DXIL IR (scripts in [`scripts/
    - **Anti-Aliasing Method:** `DLSS` *(intercepted by OptiScaler → Intel XeSS 2.x DP4a)*
    - **Dynamic Resolution Scaling (Max / Min):** `66%` / `50%` *(auto-tuned to `55%–66%` at `25 ms` budget by `FF7RDeckOpt.ini`)*
    - **Details (Background / Ocean / Character / Effect / Shadow / Fog):** `High`
+
+### Option C: Crisp 60 FPS ANR FG 2× Stack (`FF7RDeckOpt v10.7` + `OptiScaler Intel XeSS v2.0.2` + `Apex Neural Rendering FG`)
+1. Install **Apex Neural Rendering FG (ANR FG)** via Decky-MultiFrameGen for FF7 Rebirth (provides OptiScaler `dxgi.dll` + ANR FG `dlssg` backend).
+2. Install `d3d12.dll` and `presets/FF7RDeckOpt_anrfg.ini` (renamed to `FF7RDeckOpt.ini`) into `End/Binaries/Win64/`, plus `libxess.dll` (Intel XeSS v2.0.2 DP4a) alongside `dxgi.dll`.
+3. In `End/Binaries/Win64/OptiScaler.ini`:
+   - `[Upscalers] Dx12Upscaler=xess`
+   - `[Sharpness] Shader=da`, `OverrideSharpness=true`, `Sharpness=0.45`
+   - `[CAS] Enabled=true`
+   - `[FrameGen] Enabled=auto`, `FGInput=nvngxfg`, `FGOutput=auto`, `FGNvngxReplacement=Apex Neural Rendering FG`
+   - `[Log] LogToFile=false`, `LogLevel=0` *(eliminates per-frame trace disk logging)*
+   - Keep `OptiScaler/custom/Apex Neural Rendering FG/dlssg/nr_fg.ini` on `path = auto` (`portable`, ~6.0 ms on RDNA 2; `dp4a` is ~49% slower on Steam Deck).
+4. Set **Steam → FINAL FANTASY VII REBIRTH → Properties → Launch Options**:
+   ```
+   WINEDLLOVERRIDES="d3d12=n,b;dxgi=n,b" VKD3D_CONFIG=no_upload_hvv SteamDeck=0 %command%
+   ```
+5. In FF7 Rebirth's **Options → Graphics** menu:
+   - **Framerate:** `120 fps` *(important: setting `30 fps` halves ANR FG 2× to `15 real → 30 output`!)*
+   - **Dynamic Resolution Scaling (Max / Min):** `66%` / `66%` *(auto-tuned to `60–66%` at `24 ms` budget by `FF7RDeckOpt_anrfg.ini`)*
+   - **Texture / Character / Effect / Shadow / Fog:** `High` | **Background / Ocean Detail:** `Medium`
+   - **Anti-Aliasing Method:** `DLSS` *(intercepted by OptiScaler → Intel XeSS v2.0.2)* | **DLSS Frame Generation:** `2x` *(ANR FG 2×)*
 
 ---
 

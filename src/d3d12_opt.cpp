@@ -198,6 +198,7 @@ struct OptConfig {
     std::atomic<int> drsMinPct{0};                // 0=game default, else r.DynamicRes.MinScreenPercentage (e.g. 55)
     std::atomic<int> drsBudgetMs{0};              // 0=game default, else r.DynamicRes.FrameTimeBudget (e.g. 31)
     std::atomic<int> framePaceFps{0};             // 0=off, else sub-ms QPC spin-wait real-frame pacer (e.g. 30 for locked 30->90)
+    std::atomic<int> balancedQualityCVars{0};     // 1=apply crisp 60fps balanced UE4 CVars (no motion blur, half-res SSR, 1024 shadows, subtle LOD)
 };
 
 static OptConfig g_opt;
@@ -250,14 +251,15 @@ static void LoadConfigIni(HMODULE hSelf) {
         else if (_stricmp(k, "DRSMinPct") == 0) g_opt.drsMinPct.store(iv);
         else if (_stricmp(k, "DRSBudgetMs") == 0) g_opt.drsBudgetMs.store(iv);
         else if (_stricmp(k, "FramePaceFPS") == 0) g_opt.framePaceFps.store(iv);
+        else if (_stricmp(k, "BalancedQualityCVars") == 0) g_opt.balancedQualityCVars.store(iv);
     }
     fclose(f);
-    Logf("[INI] Loaded %s: master=%d shadowFar=%d slice=%d pcf=%d shLOD=%d tlv=%d tlvF=%d fogFull=%d fogSh=%d refl=%d ple=%d pleR=%d cs=%d gtao=%d meshCull=%d antiStutter=%d csmRes=%d drsMin=%d drsBudget=%d pace=%d\n",
+    Logf("[INI] Loaded %s: master=%d shadowFar=%d slice=%d pcf=%d shLOD=%d tlv=%d tlvF=%d fogFull=%d fogSh=%d refl=%d ple=%d pleR=%d cs=%d gtao=%d meshCull=%d antiStutter=%d csmRes=%d drsMin=%d drsBudget=%d pace=%d balCV=%d\n",
          dllPath, (int)g_opt.masterEnable.load(), g_opt.shadowFarRate.load(), g_opt.shadowFarSlice.load(), g_opt.shadowPCFOpt.load(), g_opt.shadowLODOpt.load(),
          g_opt.tlvRate.load(), g_opt.tlvFilterOpt.load(), g_opt.fogFullRate.load(), g_opt.fogShaderOpt.load(),
          g_opt.reflOpt.load(), g_opt.pleOpt.load(), g_opt.pleRate.load(), g_opt.contactOpt.load(),
          g_opt.gtaoOpt.load(), g_opt.meshCullOpt.load(), g_opt.antiStutterStreaming.load(),
-         g_opt.shadowCSMRes.load(), g_opt.drsMinPct.load(), g_opt.drsBudgetMs.load(), g_opt.framePaceFps.load());
+         g_opt.shadowCSMRes.load(), g_opt.drsMinPct.load(), g_opt.drsBudgetMs.load(), g_opt.framePaceFps.load(), g_opt.balancedQualityCVars.load());
 }
 static std::atomic<uint64_t> g_frameIdx{0};
 static ID3D12Device* g_device = nullptr;
@@ -1437,14 +1439,27 @@ static void ReadbackRing(uint32_t idx) {
 static void ApplyAutoCVars(uint64_t fidx) {
     if (!g_opt.masterEnable.load(std::memory_order_relaxed)) return;
     if (fidx < 120 || (fidx % 180) != 0) return;
-    auto ensureInt = [](const char* name, int target) {
-        if (target <= 0) return;
+    auto ensureIntVal = [](const char* name, int target) {
         int32_t iv = 0; float fv = 0.0f;
         if (ReadUE4CVar(name, iv, fv) && iv != target) {
             char buf[32];
             snprintf(buf, sizeof(buf), "%d", target);
             if (SetUE4CVar(name, buf)) {
                 Logf("[CVAR-AUTO] %s: %d -> %d\n", name, iv, target);
+            }
+        }
+    };
+    auto ensureInt = [&](const char* name, int target) {
+        if (target <= 0) return;
+        ensureIntVal(name, target);
+    };
+    auto ensureFloatVal = [](const char* name, float target) {
+        int32_t iv = 0; float fv = 0.0f;
+        if (ReadUE4CVar(name, iv, fv) && fabsf(fv - target) > 0.005f) {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%.3f", target);
+            if (SetUE4CVar(name, buf)) {
+                Logf("[CVAR-AUTO] %s: %.3f -> %.3f\n", name, fv, target);
             }
         }
     };
@@ -1458,6 +1473,15 @@ static void ApplyAutoCVars(uint64_t fidx) {
     ensureInt("r.Shadow.MaxCSMResolution", g_opt.shadowCSMRes.load(std::memory_order_relaxed));
     ensureInt("r.DynamicRes.MinScreenPercentage", g_opt.drsMinPct.load(std::memory_order_relaxed));
     ensureInt("r.DynamicRes.FrameTimeBudget", g_opt.drsBudgetMs.load(std::memory_order_relaxed));
+    if (g_opt.balancedQualityCVars.load(std::memory_order_relaxed) != 0) {
+        ensureIntVal("r.MotionBlurQuality", 0);
+        ensureIntVal("r.SSR.Quality", 2);
+        ensureIntVal("r.BloomQuality", 3);
+        ensureIntVal("r.DepthOfFieldQuality", 1);
+        ensureIntVal("r.Shadow.MaxResolution", 1024);
+        ensureFloatVal("r.ViewDistanceScale", 0.85f);
+        ensureFloatVal("r.StaticMeshLODDistanceScale", 1.25f);
+    }
 }
 
 static void PollCommandFile() {
@@ -1575,6 +1599,7 @@ static void PollCommandFile() {
                 else if (strcmp(arg1, "gtao") == 0) g_opt.gtaoOpt.store(atoi(arg2));
                 else if (strcmp(arg1, "mesh_cull") == 0) g_opt.meshCullOpt.store(atoi(arg2));
                 else if (strcmp(arg1, "pace") == 0) { g_opt.framePaceFps.store(atoi(arg2)); g_paceNextTargetMs = 0.0; }
+                else if (strcmp(arg1, "balanced_cvars") == 0) g_opt.balancedQualityCVars.store(atoi(arg2));
                 else if (strcmp(arg1, "all") == 0) {
                     int on = atoi(arg2);
                     g_opt.masterEnable.store(true);
@@ -3134,11 +3159,11 @@ BOOL WINAPI DllMain(HINSTANCE hInst, DWORD reason, LPVOID) {
                            (LPCSTR)&DllMain, &hPinned);
         g_vehHandle = AddVectoredExceptionHandler(1, CrashVEH);
         HookExeIAT("XINPUT1_3.dll", "XInputGetState", 2, (void*)hk_XInputGetState, (void**)&o_XInputGetState);
-        Logf("\n================ FF7RDeckOpt v10.3 ATTACH (pid=%lu) ================\n", GetCurrentProcessId());
+        Logf("\n================ FF7RDeckOpt v10.7 ATTACH (pid=%lu) ================\n", GetCurrentProcessId());
         LoadConfigIni(hInst);
     } else if (reason == DLL_PROCESS_DETACH) {
         if (g_vehHandle) { RemoveVectoredExceptionHandler(g_vehHandle); g_vehHandle = nullptr; }
-        Logf("================ FF7RDeckOpt v10.3 DETACH (frames=%llu) ================\n",
+        Logf("================ FF7RDeckOpt v10.7 DETACH (frames=%llu) ================\n",
              (unsigned long long)g_totalPresents.load());
     }
     return TRUE;
